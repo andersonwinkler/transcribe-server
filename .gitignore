@@ -1,0 +1,35 @@
+# Local / installed secrets and runtime artifacts
+# Operator config is copied from config.example.json and may hold API keys.
+config.json
+*.local.json
+
+# Model weights are NEVER committed: the repo ships descriptor templates
+# (models/*.json) only, operators supply the GGUFs.
+*.gguf
+*.gguf.part
+models/*.gguf
+
+# Runtime scratch: staged inputs + job artifacts (TTL-purged at runtime).
+work/
+work-*/
+jobs/
+*.part
+*.tmp
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.venv*/
+venv/
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Editors / OS
+.DS_Store
+.idea/
+.vscode/

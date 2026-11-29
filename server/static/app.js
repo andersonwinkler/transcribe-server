@@ -1,0 +1,845 @@
+// ============================================================================
+// Transcribe Server Web UI
+// ============================================================================
+
+// API base path (relative to current page, works if mounted under any prefix)
+const API_BASE = './api/v1';
+
+// API key storage (gate pattern, same semantics as marker-server UI):
+// sessionStorage by default — the key lives for this tab only; localStorage
+// when "Remember on this computer" is ticked, until cleared via the footer.
+const STORAGE_API_KEY='transcribe-server-api-key';
+const STORAGE_KEY_REMEMBER='transcribe-server-api-key-remember';
+const STORAGE_JOB_ID = 'transcribe_last_job_id';
+
+// DOM Elements
+const els = {
+    inputTypeRadios: document.querySelectorAll('input[name="input-type"]'),
+    dropZone: document.getElementById('drop-zone'),
+    fileInput: document.getElementById('file-input'),
+    urlInput: document.getElementById('url-input'),
+    youtubeInput: document.getElementById('youtube-input'),
+    modelSelect: document.getElementById('model-select'),
+    modelOptions: document.getElementById('model-options'),
+    modelOptionsContainer: document.getElementById('model-options-container'),
+    removeAds: document.getElementById('remove-ads'),
+    outputTranscript: document.getElementById('output-transcript'),
+    transcriptFormat: document.getElementById('transcript-format'),
+    transcriptFormatGroup: document.getElementById('transcript-format-group'),
+    outputAdFree: document.getElementById('output-ad-free'),
+    adFreeFormat: document.getElementById('ad-free-format'),
+    adFreeFormatGroup: document.getElementById('ad-free-format-group'),
+    outputOriginal: document.getElementById('output-original'),
+    submitBtn: document.getElementById('submit-btn'),
+    progressSection: document.getElementById('progress-section'),
+    jobStatus: document.getElementById('job-status'),
+    progressBar: document.getElementById('progress-bar'),
+    processed: document.getElementById('processed'),
+    total: document.getElementById('total'),
+    progressStage: document.getElementById('progress-stage'),
+    progressError: document.getElementById('progress-error'),
+    deleteJobBtn: document.getElementById('delete-job-btn'),
+    resultSection: document.getElementById('result-section'),
+    resultJobId: document.getElementById('result-job-id'),
+    resultState: document.getElementById('result-state'),
+    resultStarted: document.getElementById('result-started'),
+    resultFinished: document.getElementById('result-finished'),
+    transcriptArtifact: document.getElementById('transcript-artifact'),
+    transcriptFormatResult: document.getElementById('transcript-format-result'),
+    adFreeArtifact: document.getElementById('ad-free-artifact'),
+    adFreeFormatResult: document.getElementById('ad-free-format-result'),
+    originalArtifact: document.getElementById('original-artifact'),
+    adSpansSection: document.getElementById('ad-spans-section'),
+    adSpans: document.getElementById('ad-spans'),
+    newJobBtn: document.getElementById('new-job-btn'),
+};
+
+let currentJobId = null;
+let pollInterval = null;
+
+// ============================================================================
+// API Key Gate
+// ============================================================================
+
+const gate = {
+    root: document.getElementById('gate'),
+    app: document.getElementById('app'),
+    form: document.getElementById('keyform'),
+    input: document.getElementById('api-key-input'),
+    remember: document.getElementById('remember-key'),
+    status: document.getElementById('key-status'),
+    clearBtn: document.getElementById('clear-key'),
+};
+
+let authNeeded = true;
+
+function getKey() {
+    return (sessionStorage.getItem(STORAGE_API_KEY)
+        || localStorage.getItem(STORAGE_API_KEY) || '').trim();
+}
+
+function setKey(value, remember) {
+    const v = value.trim();
+    sessionStorage.removeItem(STORAGE_API_KEY);
+    localStorage.removeItem(STORAGE_API_KEY);
+    if (remember) {
+        localStorage.setItem(STORAGE_KEY_REMEMBER, '1');
+        localStorage.setItem(STORAGE_API_KEY, v);
+    } else {
+        localStorage.removeItem(STORAGE_KEY_REMEMBER);
+        sessionStorage.setItem(STORAGE_API_KEY, v);
+    }
+}
+
+function clearKey() {
+    sessionStorage.removeItem(STORAGE_API_KEY);
+    localStorage.removeItem(STORAGE_API_KEY);
+    localStorage.removeItem(STORAGE_KEY_REMEMBER);
+}
+
+function showGate(message) {
+    gate.root.classList.add('active');
+    gate.app.classList.remove('active');
+    gate.status.textContent = message || '';
+    gate.input.value = '';
+    gate.remember.checked = localStorage.getItem(STORAGE_KEY_REMEMBER) === '1';
+    gate.input.focus();
+}
+
+function showApp() {
+    gate.root.classList.remove('active');
+    gate.app.classList.add('active');
+    gate.status.textContent = '';
+}
+
+// GET /models is the auth-required probe endpoint: unauthenticated it
+// answers 401; with a valid key 200; 5xx means the verdict is unavailable,
+// not that the key is wrong.
+async function validateKey(key) {
+    const res = await fetch(`${API_BASE}/models`, {
+        headers: { 'Authorization': 'Bearer ' + key },
+    });
+    if (res.status === 401) return { ok: false, reason: 'invalid' };
+    if (res.status === 200) return { ok: true };
+    if (res.status >= 500) return { ok: false, reason: 'unavailable' };
+    return { ok: false, reason: 'unexpected' };
+}
+
+async function authRequired() {
+    const res = await fetch(`${API_BASE}/models`);
+    return res.status === 401;
+}
+
+function setupGateListeners() {
+    gate.form.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const key = gate.input.value.trim();
+        if (!key) return;
+        gate.status.textContent = 'Checking…';
+        try {
+            const verdict = await validateKey(key);
+            if (!verdict.ok) {
+                gate.status.textContent = verdict.reason === 'unavailable'
+                    ? 'API unreachable.'
+                    : 'Invalid API key.';
+                return;
+            }
+            setKey(key, gate.remember.checked);
+            showApp();
+            fetchModels();
+        } catch (err) {
+            gate.status.textContent = err.message || String(err);
+        }
+    });
+
+    gate.clearBtn.addEventListener('click', () => {
+        clearKey();
+        if (authNeeded) {
+            showGate('API key cleared.');
+        } else {
+            showApp();
+        }
+    });
+}
+
+// ============================================================================
+// Initialization
+// ============================================================================
+
+async function init() {
+    // Load last job ID for resuming
+    const savedJobId = localStorage.getItem(STORAGE_JOB_ID);
+    if (savedJobId) {
+        currentJobId = savedJobId;
+    }
+
+    setupEventListeners();
+    setupGateListeners();
+
+    // Boot the gate: is a key needed, and is a stored one still valid?
+    try {
+        authNeeded = await authRequired();
+    } catch (err) {
+        showGate('API unreachable. Try again when the server is up.');
+        return;
+    }
+    if (!authNeeded) {
+        showApp();
+        await fetchModels();
+        return;
+    }
+
+    const key = getKey();
+    if (!key) {
+        showGate();
+        return;
+    }
+    try {
+        const verdict = await validateKey(key);
+        if (!verdict.ok) {
+            clearKey();
+            showGate(verdict.reason === 'unavailable'
+                ? 'API unreachable. Try again when the server is up.'
+                : 'That saved key was rejected. Enter a valid API key.');
+            return;
+        }
+    } catch (err) {
+        showGate('API unreachable. Try again when the server is up.');
+        return;
+    }
+    showApp();
+    await fetchModels();
+}
+
+// ============================================================================
+// API Helpers
+// ============================================================================
+
+async function apiFetch(url, options = {}) {
+    const headers = {
+        'Content-Type': 'application/json',
+        ...options.headers,
+    };
+
+    // Multipart bodies must not carry a preset Content-Type: the browser
+    // has to generate it together with the multipart boundary.
+    if (options.body instanceof FormData) {
+        delete headers['Content-Type'];
+    }
+
+    // Add Bearer token from the gate store (sessionStorage/localStorage)
+    const apiKey = getKey();
+    if (apiKey) {
+        headers['Authorization'] = `Bearer ${apiKey}`;
+    }
+
+    const response = await fetch(`${API_BASE}${url}`, { ...options, headers });
+
+    if (response.status === 401) {
+        // Central handler: any mid-session rejection drops the stored key
+        // and returns the user to the gate (no stale key retry loops).
+        clearKey();
+        showGate('API key rejected. Enter it again.');
+        throw new Error('Invalid API key');
+    }
+
+    return response;
+}
+
+// Build an Error carrying the server's real error shape. Routes answer
+// {"error": {"code", "message", "detail"}} (see server/app.py handlers);
+// surface code + message instead of a bare HTTP status.
+async function apiError(response, fallback) {
+    let message = `${fallback} (HTTP ${response.status})`;
+    try {
+        const body = await response.json();
+        const err = body && body.error;
+        if (err && (err.code || err.message)) {
+            message = `${fallback}: ${err.code || 'error'} — ${err.message || ''}`.trim();
+        }
+    } catch (_) {
+        /* non-JSON body: keep the status-based message */
+    }
+    return new Error(message);
+}
+
+// ============================================================================
+// Models Endpoint
+// ============================================================================
+
+async function fetchModels() {
+    try {
+        const response = await apiFetch('/models');
+        const models = await response.json();
+
+        // Populate model select
+        els.modelSelect.innerHTML = '';
+        models.forEach(model => {
+            const option = document.createElement('option');
+            option.value = model.id;
+            option.textContent = `${model.family}/${model.variant}`;
+            els.modelSelect.appendChild(option);
+        });
+
+        // Enable submit button once models are loaded
+        els.submitBtn.disabled = false;
+
+    } catch (error) {
+        console.error('Failed to fetch models:', error);
+        els.modelSelect.innerHTML = '<option value="" disabled selected>Error loading models</option>';
+    }
+}
+
+// ============================================================================
+// Input Type Handling
+// ============================================================================
+
+function setupEventListeners() {
+    // Input type change
+    els.inputTypeRadios.forEach(radio => {
+        radio.addEventListener('change', (e) => {
+            handleInputTypeChange(e.target.value);
+        });
+    });
+
+    // File input change (for drop zone)
+    els.fileInput.addEventListener('change', () => {
+        if (els.fileInput.files.length > 0) {
+            els.dropZone.classList.add('has-file');
+        }
+    });
+
+    // Model selection change
+    els.modelSelect.addEventListener('change', handleModelChange);
+
+    // Output transcript toggle controls transcript format visibility
+    els.outputTranscript.addEventListener('change', () => {
+        toggleTranscriptFormat(els.outputTranscript.checked);
+    });
+
+    // Audio output (ad-free or original) controls audio format visibility
+    const syncAudioFormatVisibility = () => {
+        toggleAdFreeFormat(els.outputAdFree.checked || els.outputOriginal.checked);
+    };
+    els.outputAdFree.addEventListener('change', syncAudioFormatVisibility);
+    els.outputOriginal.addEventListener('change', syncAudioFormatVisibility);
+
+    // Initial visibility matches checkbox defaults
+    toggleTranscriptFormat(els.outputTranscript.checked);
+    syncAudioFormatVisibility();
+
+    // Submit button
+    els.submitBtn.addEventListener('click', handleSubmit);
+
+    // Delete job button
+    els.deleteJobBtn.addEventListener('click', deleteJob);
+
+    // New job button
+    els.newJobBtn.addEventListener('click', resetUI);
+}
+
+function handleInputTypeChange(type) {
+    // Hide all input groups
+    els.urlInput.style.display = 'none';
+    els.youtubeInput.style.display = 'none';
+
+    // Show selected input group
+    if (type === 'url') {
+        els.urlInput.style.display = 'block';
+    } else if (type === 'youtube') {
+        els.youtubeInput.style.display = 'block';
+    } else {
+        // File (default)
+        els.dropZone.style.display = 'block';
+    }
+
+    // Update drop zone visibility
+    els.dropZone.style.display = type === 'file' ? 'block' : 'none';
+}
+
+// ============================================================================
+// Model Options
+// ============================================================================
+
+async function handleModelChange() {
+    const modelId = els.modelSelect.value;
+    const response = await apiFetch(`/models`);
+    const models = await response.json();
+    const model = models.find(m => m.id === modelId);
+
+    if (!model) {
+        return;
+    }
+
+    // Show/hide model options section
+    if (model.model_options && Object.keys(model.model_options).length > 0) {
+        els.modelOptions.style.display = 'block';
+        generateModelOptions(model.model_options);
+    } else {
+        els.modelOptions.style.display = 'none';
+    }
+
+    // Enable/disable submit button
+    const hasFile = els.fileInput.files.length > 0;
+    const hasUrl = els.urlInput.value.trim() !== '';
+    const hasYoutube = els.youtubeInput.value.trim() !== '';
+    const hasInput = (hasFile || hasUrl || hasYoutube) && modelId;
+    els.submitBtn.disabled = !hasInput;
+}
+
+function generateModelOptions(modelOptions) {
+    els.modelOptionsContainer.innerHTML = '';
+
+    for (const [name, config] of Object.entries(modelOptions)) {
+        const optionDiv = document.createElement('div');
+        optionDiv.className = 'model-option';
+
+        if (config.type === 'enum') {
+            const label = document.createElement('label');
+            label.textContent = name;
+            optionDiv.appendChild(label);
+
+            const select = document.createElement('select');
+            select.name = name;
+
+            config.values.forEach(value => {
+                const option = document.createElement('option');
+                option.value = value;
+                option.textContent = value;
+                select.appendChild(option);
+            });
+
+            optionDiv.appendChild(select);
+        } else if (config.type === 'int') {
+            const wrapper = document.createElement('div');
+            wrapper.className = 'int-option';
+
+            const label = document.createElement('label');
+            label.textContent = `${name} (min: ${config.min}, max: ${config.max})`;
+            wrapper.appendChild(label);
+
+            const input = document.createElement('input');
+            input.type = 'number';
+            input.name = name;
+            input.min = config.min;
+            input.max = config.max;
+            input.value = config.default !== undefined ? config.default : config.min;
+            wrapper.appendChild(input);
+
+            optionDiv.appendChild(wrapper);
+        } else if (config.type === 'bool') {
+            const label = document.createElement('label');
+            label.className = 'checkbox-label';
+            label.innerHTML = `
+                <input type="checkbox" name="${name}" ${config.default ? 'checked' : ''}>
+                <span>${name}</span>
+            `;
+            optionDiv.appendChild(label);
+        } else {
+            console.warn(`Unknown option type: ${config.type} for ${name}`);
+        }
+
+        els.modelOptionsContainer.appendChild(optionDiv);
+    }
+}
+
+// ============================================================================
+// Option Visibility Logic
+// ============================================================================
+
+function toggleTranscriptFormat(show) {
+    els.transcriptFormatGroup.style.display = show ? 'block' : 'none';
+}
+
+function toggleAdFreeFormat(show) {
+    els.adFreeFormatGroup.style.display = show ? 'block' : 'none';
+}
+
+// ============================================================================
+// Job Submission
+// ============================================================================
+
+async function handleSubmit() {
+    // The gate guarantees a stored key before the form is ever reachable;
+    // apiFetch attaches it from storage — nothing to read or save here.
+    const modelId = els.modelSelect.value;
+    const inputType = document.querySelector('input[name="input-type"]:checked').value;
+    const removeAds = els.removeAds.checked;
+
+    // Build outputs list (server expects LIST of allowed literals: "transcript", "audio", "ad_detection")
+    const outputs = [];
+    if (els.outputTranscript.checked) outputs.push('transcript');
+    if (els.outputAdFree.checked || els.outputOriginal.checked) outputs.push('audio');
+
+    const transcriptFormat = els.transcriptFormat.value;
+    const audioFormat = els.adFreeFormat.value;
+    // srt/vtt need timestamps ≠ none; segment is the UI default.
+    const timestamps = 'segment';
+
+    // Build job_options (nested under JobCreateRequest)
+    const jobOptions = {
+        remove_ads: removeAds,
+        outputs: outputs,  // List[Literal["transcript", "audio", "ad_detection"]]
+        timestamps,
+    };
+    if (els.outputTranscript.checked) {
+        jobOptions.transcript_format = transcriptFormat;
+    }
+    if (els.outputAdFree.checked || els.outputOriginal.checked) {
+        jobOptions.audio_format = audioFormat;
+    }
+
+    // Add model options nested under job_options
+    const modelOptions = {};
+    els.modelOptionsContainer.querySelectorAll('[name]').forEach(input => {
+        modelOptions[input.name] = input.value;
+    });
+    jobOptions.model_options = modelOptions;
+
+    // Build input (REAL handler contract: input.kind + file/url/youtube properties)
+    let input = { kind: inputType };
+
+    if (inputType === 'file') {
+        const file = els.fileInput.files[0];
+        if (!file) {
+            alert('Please select a file');
+            return;
+        }
+        input.file = {
+            filename: file.name,
+            content_type: file.type || null,
+            size: file.size,
+        };
+    } else if (inputType === 'url') {
+        input.url = els.urlInput.value.trim();
+    } else if (inputType === 'youtube') {
+        input.youtube = els.youtubeInput.value.trim();
+    }
+
+    try {
+        // Prepare body. Both submit modes go through apiFetch so the POST
+        // carries the same Authorization header as every other API call.
+        let body;
+
+        if (inputType === 'file') {
+            // multipart contract (JobCreateMultipart in jobapi.py): the
+            // job-options plane is FLATTENED into individual plain form
+            // fields; only 'model_options' is JSON-encoded. There is no
+            // 'job_options' field in the multipart variant.
+            const formData = new FormData();
+            formData.append('file', els.fileInput.files[0]);
+            formData.append('model', modelId);
+            // 'outputs': comma-separated list restricted to the server's
+            // allowed values ('transcript', 'audio', 'ad_detection').
+            // UI ad-free/original audio both request the 'audio' output.
+            if (outputs.length > 0) formData.append('outputs', outputs.join(','));
+            formData.append('remove_ads', String(jobOptions.remove_ads));
+            formData.append('timestamps', timestamps);
+            formData.append('model_options', JSON.stringify(modelOptions));
+            if (els.outputTranscript.checked) {
+                formData.append('transcript_format', transcriptFormat);
+            }
+            if (els.outputAdFree.checked || els.outputOriginal.checked) {
+                formData.append('audio_format', audioFormat);
+            }
+            body = formData;
+        } else {
+            // JSON contract (JobCreateRequest in jobapi.py): nested input + job_options
+            body = JSON.stringify({
+                model: modelId,
+                input: input,
+                job_options: jobOptions,
+            });
+        }
+
+        const response = await apiFetch('/jobs', {
+            method: 'POST',
+            body,
+        });
+
+        if (!response.ok) {
+            const error = await response.json();
+            throw new Error(error.error?.message || 'Job submission failed');
+        }
+
+        const data = await response.json();
+        const jobId = data.job_id;
+
+        // Save and start polling
+        currentJobId = jobId;
+        localStorage.setItem(STORAGE_JOB_ID, jobId);
+        startPolling();
+
+        // Show progress section
+        resetUI();
+        els.progressSection.style.display = 'block';
+
+    } catch (error) {
+        console.error('Job submission error:', error);
+        if (error.message !== 'Invalid API key') {
+            alert(error.message);  // 401: the central handler re-showed the gate
+        }
+    }
+}
+
+// ============================================================================
+// Job Polling
+// ============================================================================
+
+function startPolling() {
+    if (pollInterval) {
+        clearInterval(pollInterval);
+    }
+
+    pollInterval = setInterval(pollJob, 2000); // Poll every 2 seconds
+    pollJob(); // Initial poll
+}
+
+async function pollJob() {
+    if (!currentJobId) {
+        return;
+    }
+
+    try {
+        const response = await apiFetch(`/jobs/${currentJobId}`);
+        const job = await response.json();
+
+        updateProgress(job);
+
+        // Check for completion or error
+        if (job.state === 'succeeded' || job.state === 'failed' || job.state === 'expired') {
+            stopPolling();
+            showResult(job);
+        }
+
+    } catch (error) {
+        console.error('Job polling error:', error);
+        // 401s are handled centrally in apiFetch (stored key dropped, gate
+        // re-shown); anything else just stops the poll loop.
+        stopPolling();
+    }
+}
+
+function stopPolling() {
+    if (pollInterval) {
+        clearInterval(pollInterval);
+        pollInterval = null;
+    }
+}
+
+function updateProgress(job) {
+    // Update status
+    els.jobStatus.textContent = job.state;
+    els.progressStage.textContent = `Stage: ${job.stage || 'queued'}`;
+
+    // Update progress bar
+    if (job.progress && job.progress.processed_ms !== null && job.progress.total_ms !== null) {
+        const processed = job.progress.processed_ms;
+        const total = job.progress.total_ms;
+        const percent = total > 0 ? Math.round((processed / total) * 100) : 0;
+        els.progressBar.style.width = `${percent}%`;
+        els.processed.textContent = processed;
+        els.total.textContent = total;
+    } else {
+        els.progressBar.style.width = '0%';
+        els.processed.textContent = '0';
+        els.total.textContent = '0';
+    }
+
+    // Show error if present
+    if (job.error) {
+        els.progressError.textContent = `Error: ${JSON.stringify(job.error)}`;
+        els.progressError.style.display = 'block';
+    } else {
+        els.progressError.style.display = 'none';
+    }
+
+    // Show delete button for running jobs
+    const isRunning = job.state === 'queued' || job.state === 'running';
+    els.deleteJobBtn.style.display = isRunning ? 'block' : 'none';
+}
+
+// ============================================================================
+// Result Display
+// ============================================================================
+
+// Artifact manifest from GET /jobs/{id}/result: kind ('transcript' /
+// 'ad_free_audio') -> artifact NAME. The manifest is the ONLY source of
+// artifact names: /artifacts/{name} accepts exactly the basenames listed
+// in the result document; the API has no format query parameter.
+let artifactManifest = {};
+
+async function showResult(job) {
+    els.progressSection.style.display = 'none';
+    els.resultSection.style.display = 'block';
+
+    // Update result metadata (status route returns `job_id`, not `id`)
+    els.resultJobId.textContent = job.job_id || job.id || currentJobId;
+    els.resultState.textContent = job.state;
+    els.resultStarted.textContent = job.started_at ? new Date(job.started_at * 1000).toISOString() : 'N/A';
+    els.resultFinished.textContent = job.finished_at ? new Date(job.finished_at * 1000).toISOString() : 'N/A';
+
+    // Hidden defaults; the manifest below reveals what actually exists.
+    els.transcriptArtifact.style.display = 'none';
+    els.adFreeArtifact.style.display = 'none';
+    els.originalArtifact.style.display = 'none';
+    els.adSpansSection.style.display = 'none';
+    artifactManifest = {};
+
+    if (job.state !== 'succeeded') {
+        return;
+    }
+
+    // Manifest-driven downloads: read artifact names from the result doc.
+    try {
+        const response = await apiFetch(`/jobs/${currentJobId}/result`);
+        if (!response.ok) {
+            throw await apiError(response, 'Failed to load job result');
+        }
+        const result = await response.json();
+
+        for (const artifact of result.artifacts || []) {
+            const name = artifact.name;
+            if (!name) continue;
+            const type = artifact.type || '';
+            if (type === 'transcript') {
+                artifactManifest.transcript = name;
+                els.transcriptArtifact.style.display = 'block';
+                els.transcriptFormatResult.value =
+                    (name.split('.').pop() || '').toUpperCase();
+            } else if (type === 'ad_free_audio') {
+                artifactManifest.ad_free_audio = name;
+                els.adFreeArtifact.style.display = 'block';
+                els.adFreeFormatResult.value =
+                    (name.split('.').pop() || '').toUpperCase();
+            }
+        }
+
+        // Ad spans (present only for remove_ads jobs)
+        if (result.ad_spans && result.ad_spans.length > 0) {
+            els.adSpansSection.style.display = 'block';
+            els.adSpans.textContent = JSON.stringify(result.ad_spans, null, 2);
+        }
+
+        // Surface a flat result-level error if the server attached one.
+        if (result.error) {
+            els.progressError.textContent = `Error: ${result.error.code || ''} ${result.error.message || ''}`.trim();
+            els.progressError.style.display = 'block';
+        }
+    } catch (error) {
+        if (error.message === 'Invalid API key') return;  // gate already re-shown
+        console.error('Result load error:', error);
+    }
+}
+
+// ============================================================================
+// Job Actions
+// ============================================================================
+
+async function deleteJob() {
+    if (!currentJobId) {
+        return;
+    }
+
+    if (!confirm('Delete this job? Results will be lost.')) {
+        return;
+    }
+
+    try {
+        const response = await apiFetch(`/jobs/${currentJobId}`, {
+            method: 'DELETE',
+        });
+
+        if (response.ok) {
+            stopPolling();
+            localStorage.removeItem(STORAGE_JOB_ID);
+            currentJobId = null;
+            resetUI();
+        }
+
+    } catch (error) {
+        console.error('Delete job error:', error);
+        alert('Failed to delete job');
+    }
+}
+
+async function downloadArtifact(kind) {
+    if (!currentJobId) {
+        return;
+    }
+
+    try {
+        // Manifest-driven: GET /jobs/{id}/result lists artifacts by NAME;
+        // the download route is /jobs/{id}/artifacts/{name} (name = the
+        // manifest basename — the only token the route accepts). The old
+        // format-query variant never existed server-side.
+        let name = artifactManifest[kind];
+        if (!name) {
+            const resultResponse = await apiFetch(`/jobs/${currentJobId}/result`);
+            if (!resultResponse.ok) {
+                throw await apiError(resultResponse, 'Failed to load job result');
+            }
+            const result = await resultResponse.json();
+            for (const artifact of result.artifacts || []) {
+                if (artifact && artifact.name) {
+                    artifactManifest[artifact.type] = artifact.name;
+                }
+            }
+            name = artifactManifest[kind];
+        }
+        if (!name) {
+            throw new Error(`No ${kind} artifact for this job`);
+        }
+
+        const url = `/jobs/${currentJobId}/artifacts/${encodeURIComponent(name)}`;
+
+        // apiFetch prefixes API_BASE and attaches the Authorization header
+        // (artifact downloads are an auth-protected API endpoint).
+        const response = await apiFetch(url);
+        if (!response.ok) {
+            throw await apiError(response, `Failed to download ${kind}`);
+        }
+
+        const blob = await response.blob();
+        const blobUrl = URL.createObjectURL(blob);
+
+        const a = document.createElement('a');
+        a.href = blobUrl;
+        a.download = name;
+        document.body.appendChild(a);
+        a.click();
+        document.body.removeChild(a);
+
+        URL.revokeObjectURL(blobUrl);
+
+    } catch (error) {
+        console.error('Download error:', error);
+        alert(error.message || 'Failed to download artifact');
+    }
+}
+
+// ============================================================================
+// UI Helpers
+// ============================================================================
+
+function resetUI() {
+    els.resultSection.style.display = 'none';
+    els.progressSection.style.display = 'none';
+    els.progressBar.style.width = '0%';
+    els.progressError.style.display = 'none';
+    els.deleteJobBtn.style.display = 'none';
+    
+    // Clear inputs (the API key is gate-managed and survives new jobs)
+    els.fileInput.value = '';
+    els.urlInput.value = '';
+    els.youtubeInput.value = '';
+    localStorage.removeItem(STORAGE_JOB_ID);
+    currentJobId = null;
+    stopPolling();
+}
+
+// ============================================================================
+// Start
+// ============================================================================
+
+init();

@@ -1,0 +1,23 @@
+# Example httpd reverse proxy for transcribe-server UI + API (one port).
+# Copy to your httpd conf.d directory and adjust Require rules for your site.
+#
+# UI + API: /transcribe/  → 127.0.0.1:8010/
+# Match LimitRequestBody to runtime.max_upload_bytes (default 1 GiB).
+ProxyRequests Off
+ProxyPreserveHost Off
+
+Timeout 3600
+ProxyTimeout 3600
+LimitRequestBody 1073741824
+
+RedirectMatch ^/transcribe$ /transcribe/
+
+# UI page is public; it stores auth.keys[].token in the browser and forwards Bearer.
+# Default below is loopback only — widen or replace Require rules for your network.
+<Location /transcribe/>
+    LimitRequestBody 1073741824
+    Require local
+</Location>
+
+ProxyPass        "/transcribe/" "http://127.0.0.1:8010/" timeout=3600
+ProxyPassReverse "/transcribe/" "http://127.0.0.1:8010/"

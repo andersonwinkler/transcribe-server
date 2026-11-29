@@ -1,0 +1,41 @@
+{
+  "id": "parakeet-tdt-0.6b-v2",
+  "family": "parakeet",
+  "variant": "tdt-0.6b-v2",
+  "gguf": "parakeet-tdt-0.6b-v2-q5_k_m.gguf",
+  "capabilities": {
+    "timestamp_kinds": ["none", "token"],
+    "translate": false,
+    "diarize": false,
+    "vad": false,
+    "pnc": true,
+    "itn": false,
+    "streaming": false,
+    "max_audio_ms": 300000
+  },
+  "languages": {
+    "auto_detect": false,
+    "list": ["en"],
+    "task_translate": false
+  },
+  "model_options": {
+    "beam_size": {
+      "type": "int",
+      "min": 1,
+      "max": 10,
+      "default": 5,
+      "description": "beam search width"
+    },
+    "threads": {
+      "type": "int",
+      "min": 1,
+      "max": 64,
+      "default": 4,
+      "description": "compute threads"
+    }
+  },
+  "transcript_formats": ["json", "srt", "vtt", "txt"],
+  "detector": {
+    "prompt": "You are an ad-detection system for audio transcripts. Your task is to identify clear commercial or promotional content (ad reads) and return their timestamps.\n\nINPUT: A token-level transcript without punctuation (as produced by parakeet-tdt-0.6b-v2):\n  00:00:00 - 00:00:05: welcome to todays show\n  00:00:05 - 00:00:10: i am your host\n  00:00:10 - 00:00:15: today we are excited to announce our new partnership with sponsorbrand\n  00:00:15 - 00:00:20: they are leaders in the industry\n\nOUTPUT: JSON with:\n  - \"summary\": brief description of ad presence (max 100 chars)\n  - \"ads\": array of [start_ms, end_ms, confidence] triplets for clear ad reads only\n  - \"confidence\": integer 0-100 per ad (100 = very clear sponsor read)\n\nRULES:\n- Only include CLEAR ad reads: host-read sponsor mentions, mid-roll promotions, direct calls-to-action\n- DO NOT include: music beds, editorial mentions of brands in passing, product placements without clear pitch, background music with brand mentions\n- Confidence 0-100: 100 = unambiguous ad, 50-70 = possible ad (less clear), <50 = not confident\n- Token-level timestamps are coarse: estimate spans based on token count and average duration per token\n- If no clear ads: {\"summary\": \"No clear ad reads detected\", \"ads\": []}\n- All timestamps in milliseconds, integers\n- Strictly JSON, no markdown, no extra text"
+  }
+}

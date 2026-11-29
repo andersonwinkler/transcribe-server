@@ -1,0 +1,254 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Transcribe Server</title>
+    <link rel="stylesheet" href="./style.css">
+</head>
+<body>
+    <div class="container">
+        <!-- API Key Gate: shown until a valid key is entered (the rest of
+             the UI, including file upload, stays hidden behind it). -->
+        <div id="gate">
+            <header>
+                <h1>Transcribe Server</h1>
+            </header>
+            <form id="keyform">
+                <div class="section">
+                    <label for="api-key-input">API Key (bearer token)</label>
+                    <input
+                        type="password"
+                        id="api-key-input"
+                        placeholder="Enter API key"
+                        autocomplete="off"
+                        spellcheck="false"
+                        required
+                    >
+                </div>
+                <label class="remember-check">
+                    <input type="checkbox" id="remember-key">
+                    <span>Remember on this computer</span>
+                </label>
+                <p class="lead">By default the key lasts for this tab only. Tick
+                    Remember to keep it on this computer until you clear it.</p>
+                <button type="submit" id="continue-btn" class="btn btn-primary">Continue</button>
+                <p id="key-status" class="key-status" role="alert"></p>
+            </form>
+        </div>
+
+        <div id="app">
+        <header>
+            <h1>Transcribe Server</h1>
+        </header>
+
+        <main>
+            <!-- Input Type Selection -->
+            <div class="section">
+                <label>Input Type</label>
+                <div class="radio-group">
+                    <label>
+                        <input type="radio" name="input-type" value="file" checked>
+                        Upload File
+                    </label>
+                    <label>
+                        <input type="radio" name="input-type" value="url">
+                        URL
+                    </label>
+                    <label>
+                        <input type="radio" name="input-type" value="youtube">
+                        YouTube
+                    </label>
+                </div>
+            </div>
+
+            <!-- File Drop Zone -->
+            <div id="drop-zone" class="section drop-zone">
+                <input type="file" id="file-input" name="file" accept="audio/*,video/*" required>
+                <div class="drop-zone-content">
+                    <span class="drop-icon">📁</span>
+                    <p>Drag and drop audio/video here or <span class="browse-link">browse</span></p>
+                </div>
+            </div>
+
+            <!-- URL Input -->
+            <div id="url-input" class="section input-group" style="display:none;">
+                <label for="url">Audio URL</label>
+                <input
+                    type="url"
+                    id="url"
+                    name="url"
+                    placeholder="https://example.com/audio.mp3"
+                    required
+                >
+            </div>
+
+            <!-- YouTube Input -->
+            <div id="youtube-input" class="section input-group" style="display:none;">
+                <label for="youtube">YouTube URL</label>
+                <input
+                    type="url"
+                    id="youtube"
+                    name="youtube"
+                    placeholder="https://www.youtube.com/watch?v=..."
+                    required
+                >
+            </div>
+
+            <!-- Model Selection -->
+            <div class="section">
+                <label for="model-select">Model</label>
+                <select id="model-select" required disabled>
+                    <option value="" disabled selected>Loading models...</option>
+                </select>
+            </div>
+
+            <!-- Model Options (dynamically generated) -->
+            <div id="model-options" class="section" style="display:none;">
+                <label>Model Options</label>
+                <div id="model-options-container"></div>
+            </div>
+
+            <!-- Job Options -->
+            <div class="section">
+                <label>Job Options</label>
+                <div class="options-grid">
+                    <label>
+                        <input type="checkbox" id="remove-ads">
+                        <span>Remove Ads (ad detection)</span>
+                    </label>
+                    <label>
+                        <input type="checkbox" id="output-transcript" checked>
+                        <span>Transcript</span>
+                    </label>
+                    <div id="transcript-format-group" class="sub-option">
+                        <label for="transcript-format">Format</label>
+                        <select id="transcript-format">
+                            <option value="json">JSON</option>
+                            <option value="srt">SRT</option>
+                            <option value="vtt">WebVTT</option>
+                            <option value="txt">Plain Text</option>
+                        </select>
+                    </div>
+                    <label>
+                        <input type="checkbox" id="output-ad-free">
+                        <span>Ad-free Audio</span>
+                    </label>
+                    <div id="ad-free-format-group" class="sub-option">
+                        <label for="ad-free-format">Format</label>
+                        <select id="ad-free-format">
+                            <option value="flac">FLAC (default, lossless)</option>
+                            <option value="wav">WAV</option>
+                            <option value="aac">AAC</option>
+                            <option value="opus">Opus</option>
+                            <option value="mp3">MP3 (lossy, smaller)</option>
+                        </select>
+                    </div>
+                    <label>
+                        <input type="checkbox" id="output-original">
+                        <span>Original Audio</span>
+                    </label>
+                </div>
+            </div>
+
+            <!-- Submit Button -->
+            <button id="submit-btn" class="btn btn-primary" disabled>
+                Transcribe
+            </button>
+        </main>
+
+        <!-- Progress Section -->
+        <div id="progress-section" class="section" style="display:none;">
+            <div class="progress-header">
+                <h3>Job Progress</h3>
+                <span id="job-status">queued</span>
+            </div>
+            <div class="progress-details">
+                <div class="progress-bar-container">
+                    <div id="progress-bar" class="progress-bar"></div>
+                </div>
+                <div class="progress-text">
+                    <span id="processed">0</span>ms / <span id="total">0</span>ms
+                </div>
+                <div id="progress-stage">Stage: queued</div>
+            </div>
+            <div id="progress-error" class="progress-error" style="display:none;"></div>
+            <button id="delete-job-btn" class="btn btn-danger" style="display:none;">
+                Delete Job
+            </button>
+        </div>
+
+        <!-- Result Section -->
+        <div id="result-section" class="section" style="display:none;">
+            <h3>Job Results</h3>
+            <div class="result-meta">
+                <p><strong>Job ID:</strong> <span id="result-job-id"></span></p>
+                <p><strong>State:</strong> <span id="result-state"></span></p>
+                <p><strong>Started:</strong> <span id="result-started"></span></p>
+                <p><strong>Finished:</strong> <span id="result-finished"></span></p>
+            </div>
+
+            <!-- Artifacts -->
+            <h4>Artifacts</h4>
+            <div id="download-buttons">
+            <div class="artifact-download" id="transcript-artifact" style="display:none;">
+                <h5>Transcript</h5>
+                <p>
+                    <label for="transcript-format-result">Format:</label>
+                    <select id="transcript-format-result">
+                        <option value="json">JSON</option>
+                        <option value="srt">SRT</option>
+                        <option value="vtt">WebVTT</option>
+                        <option value="txt">Plain Text</option>
+                    </select>
+                </p>
+                <button class="btn btn-download" onclick="downloadArtifact('transcript')">
+                    Download Transcript
+                </button>
+            </div>
+
+            <div class="artifact-download" id="ad-free-artifact" style="display:none;">
+                <h5>Ad-free Audio</h5>
+                <p>
+                    <label for="ad-free-format-result">Format:</label>
+                    <select id="ad-free-format-result">
+                        <option value="flac">FLAC</option>
+                        <option value="wav">WAV</option>
+                        <option value="aac">AAC</option>
+                        <option value="opus">Opus</option>
+                        <option value="mp3">MP3</option>
+                    </select>
+                </p>
+                <button class="btn btn-download" onclick="downloadArtifact('ad_free_audio')">
+                    Download Ad-free Audio
+                </button>
+            </div>
+
+            <div class="artifact-download" id="original-artifact" style="display:none;">
+                <h5>Original Audio</h5>
+                <button class="btn btn-download" onclick="downloadArtifact('original_audio')">
+                    Download Original Audio
+                </button>
+            </div>
+            </div>
+
+            <div id="ad-spans-section" class="section" style="display:none;">
+                <h4>Ad Spans</h4>
+                <pre id="ad-spans"></pre>
+            </div>
+
+            <button id="new-job-btn" class="btn btn-primary">
+                Start New Job
+            </button>
+        </div>
+
+        <!-- Bottom link: forget the key stored in this browser -->
+        <footer class="foot">
+            <button type="button" id="clear-key" class="linkish">Clear saved API key</button>
+        </footer>
+        </div><!-- /#app -->
+    </div>
+
+    <script src="./app.js"></script>
+</body>
+</html>

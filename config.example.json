@@ -1,0 +1,55 @@
+{
+  "runtime": {
+    "host": "127.0.0.1",
+    "port": 8010,
+    "pool_size": 1,
+    "work_dir": null,
+    "max_upload_bytes": 1073741824,
+    "max_fetch_bytes": 1073741824,
+    "job_ttl_seconds": 86400,
+    "model_keep_alive_seconds": 0,
+    "worker_idle_exit_seconds": 3600,
+    "progress_stall_seconds": 1800,
+    "backend": "auto",
+    "device": null
+  },
+  "cut": {
+    "merge_gap_ms": 2000,
+    "margin_ms": 150,
+    "min_ad_seconds": 3,
+    "format": "flac"
+  },
+  "auth": {
+    "keys": [
+      {
+        "label": "local",
+        "token": ""
+      }
+    ]
+  },
+  "models_dir": "models",
+  "llm": {
+    "style": "openai",
+    "base_url": "",
+    "model": "",
+    "api_key": "",
+    "timeout_seconds": 120,
+    "max_chunk_tokens": 6000,
+    "retries": 1,
+    "prompt": "",
+    "context_max_chars": 2000
+  },
+  "ingest": {
+    "ytdlp_binary": "yt-dlp",
+    "generic_name_patterns": [
+      "rec(ording|ord)?[-_ ]*\\d*",
+      "vid[-_ ]*\\d*",
+      "dsc[-_ ]*\\d*",
+      "img[-_ ]*\\d*",
+      "audio[-_ ]*\\d*",
+      "untitled",
+      "unknown",
+      "new[-_ ]*.*"
+    ]
+  }
+}
