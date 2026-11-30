@@ -13,7 +13,41 @@ the overview table below is the whole surface (also reflected in
 
 Model loading and compute placement are **server-side only** (`config.json` +
 model descriptors): clients never select a backend, device, context size, or
-weights path.
+weights path. Pipeline semantics: [`PIPELINE.md`](PIPELINE.md). Deployment:
+[`DEPLOYMENT.md`](DEPLOYMENT.md).
+
+If this file and the README disagree, the README wins; if either and the code
+disagree, the code wins.
+
+## Overview
+
+| Method | Path | Auth | Notes |
+|---|---|---|---|
+| `GET` | `/api/v1/health` | no | `{"status":"ok","version":…}` |
+| `GET` | `/api/v1/models` | yes | available model descriptors + option menus |
+| `POST` | `/api/v1/jobs` | yes | JSON or multipart → `202 {"job_id":…}` |
+| `GET` | `/api/v1/jobs/{job_id}` | yes | status snapshot |
+| `GET` | `/api/v1/jobs/{job_id}/result` | yes | result document (terminal only) |
+| `GET` | `/api/v1/jobs/{job_id}/artifacts/{name}` | yes | download one manifest artifact |
+| `DELETE` | `/api/v1/jobs/{job_id}` | yes | release a terminal job early |
+| `GET` | `/api/docs`, `/api/openapi.json` | no | Swagger UI, OpenAPI schema |
+| `GET` | `/` | no | bundled single-page web UI |
+
+Typical client flow:
+
+```text
+POST /api/v1/jobs
+        ↓
+   { job_id }
+        ↓
+GET /api/v1/jobs/{job_id}     (repeat until state is succeeded|failed|expired)
+        ↓
+GET /api/v1/jobs/{job_id}/result
+        ↓
+GET /api/v1/jobs/{job_id}/artifacts/{name}
+```
+
+---
 
 ## Authentication
 
@@ -49,48 +83,51 @@ Errors are always JSON and always **one flat object** — never nested:
 ```
 
 The same `{code, message, detail}` object appears as `error` on the job
-record and in the failed `/result` document. Full code list at the end.
+record and in the failed `/result` document. Full code list in [Error taxonomy](#error-taxonomy) below.
 
 ---
 
-## Overview
+## Error taxonomy
 
-| Method | Path | Auth | Notes |
-|---|---|---|---|
-| `GET` | `/api/v1/health` | no | `{"status":"ok","version":…}` |
-| `GET` | `/api/v1/models` | yes | available model descriptors + option menus |
-| `POST` | `/api/v1/jobs` | yes | JSON or multipart → `202 {"job_id":…}` |
-| `GET` | `/api/v1/jobs/{job_id}` | yes | status snapshot |
-| `GET` | `/api/v1/jobs/{job_id}/result` | yes | result document (terminal only) |
-| `GET` | `/api/v1/jobs/{job_id}/artifacts/{name}` | yes | download one manifest artifact |
-| `DELETE` | `/api/v1/jobs/{job_id}` | yes | release a terminal job early |
-| `GET` | `/api/docs`, `/api/openapi.json` | no | Swagger UI, OpenAPI schema |
-| `GET` | `/` | no | bundled single-page web UI |
+Job failures carry one flat machine-readable object, both in the job record
+(`GET /api/v1/jobs/{job_id}` → `error`) and in the failed `/result` document;
+HTTP error bodies wrap the same object in `{"error": …}`.
 
-Typical client flow:
+Every code the server can emit:
 
-```text
-POST /api/v1/jobs
-        ↓
-   { job_id }
-        ↓
-GET /api/v1/jobs/{job_id}     (repeat until state is succeeded|failed|expired)
-        ↓
-GET /api/v1/jobs/{job_id}/result
-        ↓
-GET /api/v1/jobs/{job_id}/artifacts/{name}
-```
+| Code | Raised when |
+|---|---|
+| `validation.model_unknown` | Model not in the registry (or excluded: missing GGUF, `id` ≠ filename stem, bad descriptor). |
+| `validation.option_unsupported` | Option the model or the server cannot honour (timestamps kind, transcript/audio format, task/language, model options, or `remove_ads` with no LLM endpoint at detect time). |
+| `validation.input` | Malformed request: missing/extra input source, `kind=upload` over JSON, bad URL, bad `job_options`, `remove_ads` with no prompt, wrong job/artifact name, job not in the required state. |
+| `ingest.download_failed` | Fetch of a URL input failed. |
+| `ingest.youtube_unavailable` | YouTube link unresolved/downloadable (`yt-dlp` missing, blocked, video gone). |
+| `ingest.too_large` | Input exceeds `runtime.max_upload_bytes` / `runtime.max_fetch_bytes` (HTTP `413` on upload). |
+| `ingest.unsupported_media` | Downloaded media cannot be decoded/normalized. |
+| `model.load_failed` | GGUF missing/unreadable, binding load error, or descriptor cross-check failure. |
+| `model.run_failed` | Transcription aborted, unreadable input, or an empty result. |
+| `detector.llm_unavailable` | Detector endpoint unreachable or every window failed after `llm.retries`. |
+| `detector.llm_timeout` | Detector call exceeded `llm.timeout_seconds`. |
+| `detector.parse_failed` | Detector reply was not the expected JSON span format. |
+| `render.failed` | `ffmpeg`/`ffprobe` failed while cutting or encoding ad-free audio. |
+| `job.expired` | Job is past its TTL; files gone (HTTP `410`). |
+| `job.unknown` | Unknown job id or invalid job id format (HTTP `404`). |
+| `internal.worker_lost` | Worker died or stalled; the supervisor killed it or it vanished mid-job (retryable, requeued once). |
+| `internal.submit_exhausted` | Job could not be handed to any worker within the submit retry budget. |
+| `internal.server_error` | Unexpected server-side failure while handling a request. |
+| `internal.crash` | Unexpected error inside a worker pipeline; `detail` carries a traceback tail. |
+| `auth.invalid_key` | Missing, malformed or unknown bearer token (HTTP `401`). |
+| `http.error` | Generic wrapper for any other HTTP exception. |
+## Endpoints
 
----
-
-## `GET /api/v1/health`
+### `GET /api/v1/health`
 
 No auth. `{"status":"ok","version":"<VERSION>"}` (version comes from the
 repo `VERSION` file).
 
 ---
 
-## `GET /api/v1/models`
+### `GET /api/v1/models`
 
 Array of every descriptor that passed the registry scan, each with `id`,
 `family`, `variant`, `gguf`, `capabilities`, `languages`, `model_options`,
@@ -111,14 +148,14 @@ duplicate `id`). Descriptor schema: [`CONFIGURATION.md`](CONFIGURATION.md).
 
 ---
 
-## `POST /api/v1/jobs`
+### `POST /api/v1/jobs`
 
 One endpoint, two encodings, exactly **one** input source per job.
 `202 {"job_id":…}` once the record exists and the input has been staged
 (multipart) — the job then runs in the background. `job_id` is a 32-hex
 string; both submit modes return the same shape.
 
-### Multipart form (file upload)
+#### Multipart form (file upload)
 
 The audio part must be named `file`; options are flat form fields
 (`outputs` comma-separated, `model_options` a JSON string,
@@ -135,7 +172,7 @@ curl -s -X POST http://127.0.0.1:8010/api/v1/jobs \
 # 202 {"job_id":"<32-hex>"}
 ```
 
-### JSON body (links)
+#### JSON body (links)
 
 `input.kind` selects the variant and is required; `kind: "upload"` is
 rejected because a JSON body cannot carry audio bytes:
@@ -166,7 +203,7 @@ descriptor's `detector.prompt` or `llm.prompt`), but the job then **fails in
 the detect stage** unless `llm.base_url` points at a usable completion
 endpoint — see [`PIPELINE.md`](PIPELINE.md).
 
-### Submit-time validation
+#### Submit-time validation
 
 Submit-time validation is exhaustive and returns `4xx` before a worker is
 ever burned:
@@ -208,7 +245,7 @@ cut off with `413` as soon as it passes `runtime.max_upload_bytes` (a job
 record created for that request is released, so rejected uploads leave
 nothing behind).
 
-### `job_options`
+#### `job_options`
 
 (JSON object; the same names as flat multipart fields.)
 
@@ -227,7 +264,7 @@ nothing behind).
 
 ---
 
-## `GET /api/v1/jobs/{job_id}`
+### `GET /api/v1/jobs/{job_id}`
 
 ```json
 {"job_id":"<32-hex>","state":"succeeded","stage":"render",
@@ -245,7 +282,7 @@ nothing behind).
 
 ---
 
-## `GET /api/v1/jobs/{job_id}/result`
+### `GET /api/v1/jobs/{job_id}/result`
 
 For a **succeeded** job, the result document (written as `meta.json` inside
 the job directory) with a `url` added to each artifact. For a **failed** job,
@@ -304,7 +341,7 @@ Succeeded document (illustrative):
 
 ---
 
-## `GET /api/v1/jobs/{job_id}/artifacts/{name}`
+### `GET /api/v1/jobs/{job_id}/artifacts/{name}`
 
 Streams one artifact. `name` is the basename from the result manifest — read
 artifact names from `/result`, never guess them. The manifest is the **only**
@@ -325,7 +362,7 @@ Artifact naming and the on-disk layout: [`PIPELINE.md`](PIPELINE.md).
 
 ---
 
-## `DELETE /api/v1/jobs/{job_id}`
+### `DELETE /api/v1/jobs/{job_id}`
 
 Releases a **terminal** job immediately: files wiped, record dropped
 (`{"status":"released"}`); later access is `404 job.unknown`. A non-terminal
@@ -334,34 +371,55 @@ tombstone that answers `410 job.expired`.
 
 ---
 
-## Error taxonomy
+## Shared schemas
 
-Job failures carry one flat machine-readable object, both in the job record
-(`GET /api/v1/jobs/{job_id}` → `error`) and in the failed `/result` document;
-HTTP error bodies wrap the same object in `{"error": …}`.
+Job status fields are documented under [`GET /api/v1/jobs/{job_id}`](#get-apiv1jobsjob_id).
+Succeeded and failed result documents are under
+[`GET /api/v1/jobs/{job_id}/result`](#get-apiv1jobsjob_idresult). Artifact naming
+and on-disk layout: [`PIPELINE.md`](PIPELINE.md). Model descriptor schema:
+[`CONFIGURATION.md`](CONFIGURATION.md).
 
-Every code the server can emit:
+## Full client recipe
 
-| Code | Raised when |
-|---|---|
-| `validation.model_unknown` | Model not in the registry (or excluded: missing GGUF, `id` ≠ filename stem, bad descriptor). |
-| `validation.option_unsupported` | Option the model or the server cannot honour (timestamps kind, transcript/audio format, task/language, model options, or `remove_ads` with no LLM endpoint at detect time). |
-| `validation.input` | Malformed request: missing/extra input source, `kind=upload` over JSON, bad URL, bad `job_options`, `remove_ads` with no prompt, wrong job/artifact name, job not in the required state. |
-| `ingest.download_failed` | Fetch of a URL input failed. |
-| `ingest.youtube_unavailable` | YouTube link unresolved/downloadable (`yt-dlp` missing, blocked, video gone). |
-| `ingest.too_large` | Input exceeds `runtime.max_upload_bytes` / `runtime.max_fetch_bytes` (HTTP `413` on upload). |
-| `ingest.unsupported_media` | Downloaded media cannot be decoded/normalized. |
-| `model.load_failed` | GGUF missing/unreadable, binding load error, or descriptor cross-check failure. |
-| `model.run_failed` | Transcription aborted, unreadable input, or an empty result. |
-| `detector.llm_unavailable` | Detector endpoint unreachable or every window failed after `llm.retries`. |
-| `detector.llm_timeout` | Detector call exceeded `llm.timeout_seconds`. |
-| `detector.parse_failed` | Detector reply was not the expected JSON span format. |
-| `render.failed` | `ffmpeg`/`ffprobe` failed while cutting or encoding ad-free audio. |
-| `job.expired` | Job is past its TTL; files gone (HTTP `410`). |
-| `job.unknown` | Unknown job id or invalid job id format (HTTP `404`). |
-| `internal.worker_lost` | Worker died or stalled; the supervisor killed it or it vanished mid-job (retryable, requeued once). |
-| `internal.submit_exhausted` | Job could not be handed to any worker within the submit retry budget. |
-| `internal.server_error` | Unexpected server-side failure while handling a request. |
-| `internal.crash` | Unexpected error inside a worker pipeline; `detail` carries a traceback tail. |
-| `auth.invalid_key` | Missing, malformed or unknown bearer token (HTTP `401`). |
-| `http.error` | Generic wrapper for any other HTTP exception. |
+```bash
+BASE=http://127.0.0.1:8010
+TOKEN=$(python3 -c "import json;print(json.load(open('config.json'))['auth']['keys'][0]['token'])")
+
+ID=$(curl -sS -X POST "$BASE/api/v1/jobs"   -H "Authorization: Bearer $TOKEN"   -F file=@episode.mp3   -F model=whisper-large-v3-turbo   -F timestamps=segment   | python3 -c 'import json,sys;print(json.load(sys.stdin)["job_id"])')
+
+while true; do
+  ST=$(curl -sS -H "Authorization: Bearer $TOKEN" "$BASE/api/v1/jobs/$ID")
+  echo "$ST"
+  STATE=$(printf '%s' "$ST" | python3 -c 'import sys,json; print(json.load(sys.stdin)["state"])')
+  case "$STATE" in succeeded|failed|expired) break ;; esac
+  sleep 2
+done
+
+curl -sS -H "Authorization: Bearer $TOKEN" "$BASE/api/v1/jobs/$ID/result" -o result.json
+# download artifacts via manifest url fields from result.json
+```
+
+## Notes for integrators
+
+1. **Auth:** send `Authorization: Bearer <token>` from `auth.keys[]`. Empty
+   tokens never authenticate. Keep the service on loopback and/or protect it at
+   the reverse proxy ([`DEPLOYMENT.md`](DEPLOYMENT.md)).
+2. **Timeouts:** jobs have no absolute wall-clock limit. A worker with no
+   progress for `runtime.progress_stall_seconds` (default 1800) is killed and
+   the job fails `internal.worker_lost` (requeued once). HTTP/proxy timeouts
+   should cover upload, polls, and artifact download — not necessarily the
+   whole transcription.
+3. **Concurrency:** `runtime.pool_size` workers; each holds its own model copy.
+   At `pool_size: 1` jobs are serial.
+4. **Models:** `/api/v1/models` only lists descriptors whose GGUF file is
+   present; missing weights are excluded at scan time. Submit options outside a
+   model's advertised menus are rejected (`validation.option_unsupported`).
+5. **Artifacts:** download only names from the result manifest; `meta.json` and
+   `normalized.wav` are not downloadable. Layout:
+   [`PIPELINE.md`](PIPELINE.md).
+6. **TTL:** finished jobs expire after `runtime.job_ttl_seconds` (default
+   86400) → `410 job.expired`. `DELETE` releases a terminal job early.
+7. **No OpenAI-shaped API:** there is no `/v1/audio/transcriptions` route.
+8. **Secrets:** LLM detector credentials live only in `config.json`; they never
+   appear in results. Rotate tokens in config and restart.
+

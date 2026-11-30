@@ -4,6 +4,9 @@ How a job flows through the server, what it writes, and how the worker pool
 behaves under failure. Endpoint shapes: [`API.md`](API.md); the knobs
 mentioned here: [`CONFIGURATION.md`](CONFIGURATION.md).
 
+If this file and the README disagree, the README wins; if either and the code
+disagree, the code wins.
+
 ## Pipeline semantics
 
 ```text
@@ -27,9 +30,6 @@ Stages: `ingest` → `normalize` → `transcribe` → `detect` → `cut` → `re
   44.1 kHz stereo ad-free file, not the 16 kHz mono the ASR stage works in.
 * The original path stays available for the whole job; `url`/`youtube`
   inputs resolve to their staged download.
-* Progress reporting is coarse: the binding exposes no incremental hook on
-  the batch path, so transcription reports 0 at its start and completion at
-  its end.
 
 ## Job storage & artifact naming
 
@@ -83,7 +83,15 @@ windows sized by `llm.max_chunk_tokens`, merges the answers into spans
   hint is given, unless the filename looks generic
   (`ingest.generic_name_patterns`).
 
-## Worker pool & failure behaviour
+## Progress semantics
+
+Progress reporting is coarse: the binding exposes no incremental hook on the
+batch path, so transcription reports `processed_ms: 0` at its start and
+completion at its end. Job `stage` values:
+`ingest` → `normalize` → `transcribe` → `detect` → `cut` → `render` (the last
+three only when ad removal runs).
+
+## Workers & failure
 
 * Workers are disposable processes (`spawn`ed, not forked). `runtime.pool_size`
   slots; a slot is reused for the next job as soon as it reports a terminal

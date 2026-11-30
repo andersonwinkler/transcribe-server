@@ -5,6 +5,9 @@ descriptors (one JSON file per model under `models_dir`). The behaviour these
 knobs produce is described in [`PIPELINE.md`](PIPELINE.md) and
 [`DEPLOYMENT.md`](DEPLOYMENT.md).
 
+If this file and the README disagree, the README wins; if either and the code
+disagree, the code wins.
+
 ## Config resolution
 
 ```bash

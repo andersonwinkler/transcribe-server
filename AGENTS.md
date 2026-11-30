@@ -47,24 +47,48 @@ installation is (or whether to install one) — the server boots fine without
 it, but every job fails at `model.load_failed`. Do **not** scan the whole
 filesystem for the library.
 
-## 2. Python environment
+## 2. Packaged install (system service)
+
+Default path when the user wants a system service. Use `scripts/install.sh`
+(re-executes under `sudo`; needs the transcribe.cpp prefix from §1; honors
+`TRANSCRIBE_CPP`, `TRANSCRIBE_BACKEND`, `TRANSCRIBE_DEVICE`,
+`TRANSCRIBE_SERVER_API_KEY`, `TRANSCRIBE_USER`). It creates user
+`transcribe`, `/opt/transcribe-server/<VERSION>/`, venv, and the systemd unit
+— enabling/starting stays manual. Details:
+[`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md).
+
+```bash
+export TRANSCRIBE_CPP=/opt/transcribe.cpp/current
+./scripts/install.sh
+sudoedit /opt/transcribe-server/current/config.json
+# point models/*.json gguf at real weights under models_dir
+sudo systemctl enable --now transcribe-server.service
+journalctl -u transcribe-server -n 50
+```
+
+Rollback: `scripts/uninstall.sh` (`--all`, `--purge`); leaves transcribe.cpp
+untouched.
+
+## 3. Dev checkout (no systemd)
+
+Only when the user wants a repo-local process instead of `/opt`:
 
 ```bash
 python3 -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
 pip install --no-deps transcribe-cpp==<version matching the native library>
+export TRANSCRIBE_LIBRARY=/path/to/libtranscribe.so   # persist in the unit or shell profile
+python -c "import server, transcribe_cpp; print('imports ok')"
 ```
 
 `--no-deps` is required (the binding must not pull its own deps). If no wheel
 exists for this Python, prefer a newer Python in the venv over building from
 source; report what you did.
 
-```bash
-export TRANSCRIBE_LIBRARY=/path/to/libtranscribe.so   # persist in the unit or shell profile
-python -c "import server, transcribe_cpp; print('imports ok')"
-```
+## 4. Config / secrets (and a model)
 
-## 3. Config
+Packaged installs already seed `config.json` and an API token. For a
+checkout:
 
 ```bash
 cp config.example.json config.json
@@ -78,12 +102,16 @@ PY
 TOKEN=$(python3 -c "import json;print(json.load(open('config.json'))['auth']['keys'][0]['token'])")
 ```
 
+Packaged token read (never echo in reports):
+
+```bash
+TOKEN=$(sudo python3 -c "import json;print(json.load(open('/opt/transcribe-server/current/config.json'))['auth']['keys'][0]['token'])")
+```
+
 Optional, only if the user requested specific compute placement: set
 `runtime.backend` / `runtime.device` (list devices with
 `transcribe-cli --list-devices`). Defaults (`auto` / `null`) are correct for
 headless first runs — do not guess device indices.
-
-## 4. A model
 
 Copy a descriptor template and point `gguf` at weights that **exist on disk**:
 
@@ -97,22 +125,26 @@ If the user has GGUF weights, use them (place/symlink under `models_dir`).
 If they do not, ask — do **not** fabricate a "working" model with an empty
 placeholder file just to make `/api/v1/models` non-empty (presence is the
 only gate; the job would then fail `model.load_failed` and you would report
-a false success).
+a false success). Descriptor schema:
+[`docs/CONFIGURATION.md`](docs/CONFIGURATION.md).
 
 ## 5. Start & verify boot
 
+Packaged: unit already started in §2. Dev:
+
 ```bash
 python -m server --config config.json        # run from the repo root (the checkout IS the package)
+# or: ./bin/run-server.sh
 ```
 
-Run it as a background process and watch its startup log: it names every
-excluded descriptor and why. Then:
+Run a checkout server as a background process and watch its startup log: it
+names every excluded descriptor and why. Then:
 
 ```bash
 curl -s http://127.0.0.1:8010/api/v1/health
 # must be exactly: {"status":"ok","version":"<VERSION>"}
 curl -s -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8010/api/v1/models
-# must contain "my-model" (an empty list = §4 not done)
+# must contain your model id (an empty list = §4 not done)
 curl -s -o /dev/null -w '%{http_code}\n' -H "Authorization: Bearer $TOKEN" \
   http://127.0.0.1:8010/api/v1/jobs/nonexistent0000   # must be 404
 curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8010/api/v1/models  # must be 401
@@ -150,28 +182,20 @@ transcription install.
 | Symptom | Cause / fix |
 |---|---|
 | startup aborts `Unknown key(s)…` | you added a key `config.py` doesn't define — check `docs/CONFIGURATION.md`, don't "fix" the code |
-| everything answers `401 auth.invalid_key` | token is still `""` (§3) or header missing/malformed (`Bearer`, not `Token`) |
+| everything answers `401 auth.invalid_key` | token is still `""` (§4) or header missing/malformed (`Bearer`, not `Token`) |
 | `/api/v1/models` → `[]` | descriptor excluded: filename ≠ `id`, GGUF missing, invalid JSON — the startup log names the reason |
 | `ModuleNotFoundError: No module named server` | not run from the checkout; `cd` to the repo root (or set `PYTHONPATH`) |
 | `model.load_failed` | binding/native version mismatch, wrong weights, or descriptor cross-check mismatch (worker log lists it) |
 | non-WAV/URL jobs die early | `ffmpeg`/`ffprobe` not on the service's `PATH` |
-| `pip install transcribe-cpp` pulls deps / fails | you forgot `--no-deps`, or no wheel for this Python (§2) |
+| `pip install transcribe-cpp` pulls deps / fails | you forgot `--no-deps`, or no wheel for this Python (§3) |
 
-## 8. Packaged install (only when asked for a system service)
+## 8. Optional reverse proxy
 
-Use `scripts/install.sh` (re-executes under `sudo`; needs the transcribe.cpp
-prefix from §1; honors `TRANSCRIBE_CPP`, `TRANSCRIBE_BACKEND`,
-`TRANSCRIBE_DEVICE`, `TRANSCRIBE_SERVER_API_KEY`, `TRANSCRIBE_USER`). It
-creates user `transcribe`, `/opt/transcribe-server/<VERSION>/`, venv, and the
-systemd unit — enabling/starting stays manual:
-
-```bash
-sudo systemctl enable --now transcribe-server.service
-journalctl -u transcribe-server -n 50
-```
-
-Then repeat §5–§6 against the service. Rollback: `scripts/uninstall.sh`
-(`--all`, `--purge`); leaves transcribe.cpp untouched.
+If the user wants Apache/nginx in front, use
+[`apache/transcribe-proxy.conf.example`](apache/transcribe-proxy.conf.example)
+(`/transcribe/` → `:8010`). After reload, re-check health and an authenticated
+`/api/v1/models` through the public prefix. See
+[`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md).
 
 ## 9. Report
 
@@ -179,4 +203,5 @@ Your final answer must state, with the command outputs as evidence: binding +
 native library version used, which model descriptor is active (and that its
 GGUF is real), health/models/401/404 probe results, the job id and its final
 state + artifact manifest, anything you could NOT verify, and anything you
-changed outside the repo (systemd units, users, `/opt`).
+changed outside the repo (systemd units, users, `/opt`, reverse-proxy
+configs). Never include the raw API token or LLM secrets in the report.

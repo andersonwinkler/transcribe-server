@@ -50,7 +50,7 @@ def parse_args(args: list[str] | None = None) -> argparse.Namespace:
     """
     parser = argparse.ArgumentParser(
         prog="transcribe-server",
-        description="Transcription server - self-hosted audio/video transcription",
+        description="Transcription server — audio/video job API and UI",
     )
     parser.add_argument(
         "--config",

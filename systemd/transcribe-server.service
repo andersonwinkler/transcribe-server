@@ -7,14 +7,14 @@ After=network-online.target
 Type=simple
 User=transcribe
 Group=transcribe
-WorkingDirectory=/opt/transcribe-server/0.1.0
-Environment=TRANSCRIBE_SERVER_CONFIG=/opt/transcribe-server/0.1.0/config.json
+WorkingDirectory=/opt/transcribe-server/0.1.1
+Environment=TRANSCRIBE_SERVER_CONFIG=/opt/transcribe-server/0.1.1/config.json
 Environment=TRANSCRIBE_LIBRARY=/opt/transcribe.cpp/current/lib64/libtranscribe.so
 Environment=HOME=/var/lib/transcribe-server
 Environment=XDG_CACHE_HOME=/var/lib/transcribe-server/cache
 # Clear DISPLAY so GPU backends that probe X11 do not spam the journal under systemd.
 Environment=DISPLAY=
-ExecStart=/opt/transcribe-server/0.1.0/bin/run-server.sh
+ExecStart=/opt/transcribe-server/0.1.1/bin/run-server.sh
 Restart=on-failure
 RestartSec=5
 TimeoutStartSec=300

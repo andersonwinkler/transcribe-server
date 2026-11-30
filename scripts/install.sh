@@ -229,7 +229,7 @@ fi
 
 UNIT_DIR=/etc/systemd/system
 LIB_ENV="${TRANSCRIBE_LIBRARY:-/opt/transcribe.cpp/current/lib64/libtranscribe.so}"
-sed -e "s|/opt/transcribe-server/0.1.0|$PREFIX|g" \
+sed -e "s|/opt/transcribe-server/0.1.1|$PREFIX|g" \
     -e "s|^User=transcribe$|User=$TRANSCRIBE_USER|" \
     -e "s|^Group=transcribe$|Group=$TRANSCRIBE_USER|" \
     -e "s|/var/lib/transcribe-server|$TRANSCRIBE_STATE_DIR|g" \

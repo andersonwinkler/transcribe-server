@@ -114,7 +114,7 @@ def create_app(
 
     app = FastAPI(
         title="Transcribe Server API",
-        description="A self-hosted transcription appliance: audio/video in, "
+        description="A transcription job server: audio/video in, "
                     "timestamped transcripts and (optionally) ad-free audio out.",
         docs_url="/api/docs",
         openapi_url="/api/openapi.json",

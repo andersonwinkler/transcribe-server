@@ -1,8 +1,8 @@
 # transcribe-server deployment
 
-Operational companion to the README: running the packaged service, putting a
-proxy in front of it, day-to-day checks, troubleshooting and upgrades. If this
-file and the README disagree, the README wins; if either and the code
+Operational companion to the README: packaged install layout, systemd, reverse
+proxy, security, routine checks, troubleshooting, upgrades, and uninstall. If
+this file and the README disagree, the README wins; if either and the code
 disagree, the code wins.
 
 ## Packaged layout
@@ -30,18 +30,53 @@ The native transcribe.cpp library stays separate under
 Dev checkouts can instead run `python -m server --config config.json` from the
 repo root (see README).
 
+## What install does
+
+Run as any user; it re-executes under `sudo`. Does **not** install
+transcribe.cpp itself.
+
+- Resolves `libtranscribe.so` from `TRANSCRIBE_LIBRARY` or
+  `$TRANSCRIBE_CPP/lib64|lib/` (default `TRANSCRIBE_CPP=/opt/transcribe.cpp/current`).
+- Creates state dir `/var/lib/transcribe-server/{cache,work}` (override
+  `TRANSCRIBE_STATE_DIR`).
+- Creates system user `transcribe` (override `TRANSCRIBE_USER`) with home =
+  state dir; `chmod 700` on the state dir.
+- Adds the user to `video` / `render` when those groups exist.
+- Installs into `/opt/transcribe-server/<VERSION>/` (rsync `server/`, copy
+  `bin/`, model descriptor templates without `.gguf`, docs, apache examples,
+  `VERSION`, `LICENSE`, `requirements.txt`).
+- Seeds `config.json` from `config.example.json` on first install: absolute
+  `work_dir` / `models_dir`, optional `TRANSCRIBE_BACKEND` /
+  `TRANSCRIBE_DEVICE`; generates `auth.keys[0].token` (or
+  `TRANSCRIBE_SERVER_API_KEY`); on upgrade keeps existing config but fills an
+  empty token.
+- Creates a venv; `pip install -r requirements.txt`; installs
+  `transcribe-cpp==<native VERSION>` with `--no-deps` (or
+  `TRANSCRIBE_CPP_WHEEL`).
+- Permissions: prefix `root:root`; `config.json` `root:transcribe` mode
+  `640`.
+- Writes the systemd unit (sed paths/user/library), symlinks `current`,
+  `systemctl daemon-reload`; enabling/starting stays manual.
+
+```bash
+sudoedit /opt/transcribe-server/current/config.json
+sudo systemctl enable --now transcribe-server.service
+journalctl -u transcribe-server -f
+sudo systemctl restart transcribe-server.service   # after config edits
+```
+
+API token (packaged install):
+
+```bash
+sudo python3 -c "import json;print(json.load(open('/opt/transcribe-server/current/config.json'))['auth']['keys'][0]['token'])"
+```
+
 ## systemd
 
 The unit ships as
 [`../systemd/transcribe-server.service`](../systemd/transcribe-server.service)
 and is installed (with `daemon-reload`) by `scripts/install.sh`; enabling and
-starting stays manual:
-
-```bash
-sudo systemctl enable --now transcribe-server.service
-journalctl -u transcribe-server -f
-sudo systemctl restart transcribe-server.service   # after config edits
-```
+starting stays manual.
 
 Config changes take effect on restart. The job table is in-memory, so a
 process restart starts empty — in-flight and queued jobs are not recovered
@@ -59,12 +94,6 @@ them. To free a big model earlier without killing the worker, set
 `runtime.model_keep_alive_seconds` (> 0): an idle resident model is unloaded
 inside the live worker and reloaded on the next job — whichever of the two
 idle timers fires first wins.
-
-API token (packaged install):
-
-```bash
-sudo python3 -c "import json;print(json.load(open('/opt/transcribe-server/current/config.json'))['auth']['keys'][0]['token'])"
-```
 
 ## Reverse proxy
 
@@ -91,6 +120,19 @@ location /transcribe/ {
 
 The `Authorization: Bearer …` header is passed through untouched; the server
 does no TLS of its own.
+
+## Security
+
+- systemd runs as **`transcribe`** (not root). Code under the prefix is
+  root-owned; `config.json` is `root:transcribe` mode `640`; job scratch lives
+  under the state dir (`chmod 700`).
+- Bearer tokens in `auth.keys[]`; empty tokens are disabled by design. Default
+  bind is `127.0.0.1:8010`. Off localhost, terminate **HTTPS** in front.
+- No TLS, accounts, rate limiting, or webhooks in-process — put those at the
+  proxy.
+- Unit hardening: `PrivateTmp`, `NoNewPrivileges`, `UMask=0027`.
+- LLM detector credentials live only in `config.json` and never appear in API
+  responses.
 
 ## Routine checks
 
@@ -125,16 +167,20 @@ descriptor, or duplicate `id`).
 | `job.expired` (`410`) | past `runtime.job_ttl_seconds` — resubmit; nothing is archived |
 | disk growth in `runtime.work_dir` | it self-purges on TTL; `rm -rf <work_dir>/jobs/*` is always safe (in-flight jobs fail and get resubmitted) |
 
-## Upgrading the binding
+## Upgrades
 
-The `transcribe-cpp` binding is 0.x and its Python binding is version-pinned
-to its native library. Upgrade by installing a new
-`/opt/transcribe.cpp/<ver>/`, pointing `current` at it, re-running
-`./scripts/install.sh` (or refreshing `TRANSCRIBE_LIBRARY` + the venv wheel),
-and restarting; expect in-flight jobs to be lost (clients resubmit). Load each
-model once after an upgrade: a descriptor that no longer matches the binding
-fails with `model.load_failed` and a log line listing the cross-check
-mismatches, instead of quietly producing bad transcripts.
+Upgrade the packaged server by installing a newer checkout (re-run
+`./scripts/install.sh`); existing `config.json` is preserved (empty API token
+filled if needed). Restart the unit; expect in-flight jobs to be lost (clients
+resubmit).
+
+The `transcribe-cpp` binding is 0.x and version-pinned to its native library.
+Upgrade the engine by installing a new `/opt/transcribe.cpp/<ver>/`, pointing
+`current` at it, refreshing `TRANSCRIBE_LIBRARY` + the venv wheel (or
+re-running install), and restarting. Load each model once after an upgrade: a
+descriptor that no longer matches the binding fails with `model.load_failed`
+and a log line listing the cross-check mismatches, instead of quietly
+producing bad transcripts.
 
 ## Uninstall
 
