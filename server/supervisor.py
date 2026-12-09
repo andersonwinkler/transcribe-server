@@ -201,6 +201,36 @@ class Supervisor:
         slot.spawned_at = time.time()
         logger.info("Spawned worker slot=%d pid=%d", slot_idx, p.pid)
 
+    def abort_job(self, job_id: str) -> bool:
+        """Kill the worker running ``job_id`` without synthesizing worker_lost.
+
+        The dispatcher marks the job decided and the API releases the
+        record; a late death event must not requeue or succeed the job.
+        Returns True if a slot was killed.
+        """
+        info = self._jobs.pop(job_id, None)
+        slot = None
+        if info is not None and 0 <= info.slot < len(self._slots):
+            slot = self._slots[info.slot]
+        else:
+            for candidate in self._slots:
+                if candidate.job is not None and candidate.job.job_id == job_id:
+                    slot = candidate
+                    break
+        if slot is None:
+            return False
+        if slot.job is not None and slot.job.job_id == job_id:
+            slot.job = None
+        self._last_progress.pop(job_id, None)
+        self._kill_slot(slot)
+        # User cancel is not respawn thrash: reset the counter. Zeroing
+        # spawned_at is not enough — it is falsy, so the healthy-worker
+        # reset never runs and the next _respawn_slot still increments.
+        slot.respawn_count = 0
+        self._respawn_slot(slot)
+        logger.info('abort_job: killed worker for job %s', job_id)
+        return True
+
     def _kill_slot(self, slot: WorkerSlot) -> None:
         """Terminate a worker (graceful, then SIGKILL) and release its queues.
 

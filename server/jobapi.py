@@ -5,7 +5,7 @@ This module provides:
 - GET /api/v1/jobs/{job_id} - Query job status
 - GET /api/v1/jobs/{job_id}/result - Get job result metadata
 - GET /api/v1/jobs/{job_id}/artifacts/{name} - Download individual artifacts
-- DELETE /api/v1/jobs/{job_id} - Release (delete) a job
+- DELETE /api/v1/jobs/{job_id} - Cancel a queued/running job, or release a terminal one
 
 All validation runs at submit time () before queueing.
 """
@@ -52,7 +52,7 @@ class JobOptions(BaseModel):
     """Job-specific options (model-independent)."""
 
     remove_ads: bool = False
-    outputs: list[Literal["transcript", "audio", "ad_detection"]] = Field(
+    outputs: list[Literal["transcript", "audio", "ad_detection", "original_audio"]] = Field(
         default_factory=lambda: ["transcript"]
     )
     timestamps: str = "segment"  # enum: none, segment, word, token
@@ -128,7 +128,7 @@ class JobCreateResponse(BaseModel):
 # Validation helpers
 # ============================================================================
 
-OUTPUTS_ALLOWED = {"transcript", "audio", "ad_detection"}
+OUTPUTS_ALLOWED = {"transcript", "audio", "ad_detection", "original_audio"}
 
 # job_options context fields: free-text provenance hints, str-only.
 # (remove_ads/outputs/timestamps/... are validated elsewhere, not here.)
@@ -276,8 +276,8 @@ def validate_audio_format(
     outputs: list[str], audio_format: str | None
 ) -> tuple[bool, str]:
     """Validate audio_format when an audio output is requested."""
-    if "audio" not in outputs:
-        return True, ""
+    if 'audio' not in outputs:
+        return True, ''
     if audio_format is None or audio_format == "":
         return True, ""
     fmt = audio_format.lower()
@@ -403,17 +403,25 @@ def validate_remove_ads(
         (is_valid, error_message).
     """
     if not remove_ads:
-        return True, ""
+        return True, ''
 
-    # Check for ad detector prompt in descriptor
+    base_url = ''
+    llm = getattr(config, 'llm', None)
+    if llm is not None:
+        base_url = str(getattr(llm, 'base_url', '') or '')
+    if not base_url.strip():
+        return (
+            False,
+            'validation.option_unsupported: remove_ads=true requires a configured LLM detector',
+        )
+
     if descriptor.detector and descriptor.detector.prompt:
-        return True, ""
+        return True, ''
 
-    # Fallback to config
-    if config.llm.prompt:
-        return True, ""
+    if llm is not None and getattr(llm, 'prompt', ''):
+        return True, ''
 
-    return False, "validation.input: remove_ads enabled but no ad detector prompt available"
+    return False, 'validation.input: remove_ads enabled but no ad detector prompt available'
 
 
 def validate_context_fields(
@@ -742,15 +750,15 @@ async def _handle_multipart_create(
             },
         )
 
-    # Validate options
-    if not validate_model_options(model_desc, options.model_options)[0]:
+    mo_ok, mo_err = validate_model_options(model_desc, options.model_options)
+    if not mo_ok:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail={
-                "error": {
-                    "code": "validation.option_unsupported",
-                    "message": "Invalid model options",
-                    "detail": None,
+                'error': {
+                    'code': 'validation.option_unsupported',
+                    'message': mo_err,
+                    'detail': None,
                 }
             },
         )
@@ -896,14 +904,19 @@ async def _handle_multipart_create(
             },
         )
 
-    if not validate_remove_ads(model_desc, config, form_data.remove_ads)[0]:
+    ads_ok, ads_err = validate_remove_ads(model_desc, config, form_data.remove_ads)
+    if not ads_ok:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail={
-                "error": {
-                    "code": "validation.input",
-                    "message": "remove_ads enabled but no ad detector prompt available",
-                    "detail": None,
+                'error': {
+                    'code': (
+                        'validation.option_unsupported'
+                        if 'option_unsupported' in ads_err
+                        else 'validation.input'
+                    ),
+                    'message': ads_err,
+                    'detail': None,
                 }
             },
         )
@@ -1229,15 +1242,15 @@ async def _handle_json_create(
             },
         )
 
-    # Validate model options
-    if not validate_model_options(model_desc, options.model_options)[0]:
+    mo_ok, mo_err = validate_model_options(model_desc, options.model_options)
+    if not mo_ok:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail={
-                "error": {
-                    "code": "validation.option_unsupported",
-                    "message": "Invalid model options",
-                    "detail": None,
+                'error': {
+                    'code': 'validation.option_unsupported',
+                    'message': mo_err,
+                    'detail': None,
                 }
             },
         )
@@ -1303,15 +1316,19 @@ async def _handle_json_create(
             },
         )
 
-    # Validate remove_ads
-    if not validate_remove_ads(model_desc, config, options.remove_ads)[0]:
+    ads_ok, ads_err = validate_remove_ads(model_desc, config, options.remove_ads)
+    if not ads_ok:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail={
-                "error": {
-                    "code": "validation.input",
-                    "message": "remove_ads enabled but no ad detector prompt available",
-                    "detail": None,
+                'error': {
+                    'code': (
+                        'validation.option_unsupported'
+                        if 'option_unsupported' in ads_err
+                        else 'validation.input'
+                    ),
+                    'message': ads_err,
+                    'detail': None,
                 }
             },
         )
@@ -1693,10 +1710,16 @@ async def get_artifact(
         media_type = "audio/wav"
     elif name.endswith(".flac"):
         media_type = "audio/flac"
-    elif name.endswith((".mp3", ".aac")):
-        media_type = "audio/mpeg"
-    elif name.endswith((".opus", ".ogg")):
-        media_type = "audio/ogg"
+    elif name.endswith(('.mp3', '.aac')):
+        media_type = 'audio/mpeg'
+    elif name.endswith(('.opus', '.ogg')):
+        media_type = 'audio/ogg'
+    elif name.endswith('.m4a'):
+        media_type = 'audio/mp4'
+    elif name.endswith('.mp4'):
+        media_type = 'video/mp4'
+    elif name.endswith('.webm'):
+        media_type = 'video/webm'
     elif name.endswith(".json"):
         media_type = "application/json"
     elif name.endswith((".srt", ".txt")):
@@ -1708,18 +1731,17 @@ async def get_artifact(
 
 
 @router.delete("/{job_id}")
-async def delete_job(job_id: str, job_table: Optional[JobTable] = Depends(_get_job_table)) -> dict[str, str]:
-    """Delete (release) a job.
-
-    Args:
-        job_id: Job ID.
-        job_table: JobTable instance (created from config if None).
+async def delete_job(
+    request: Request,
+    job_id: str,
+    job_table: Optional[JobTable] = Depends(_get_job_table),
+) -> dict[str, str]:
+    """Cancel a queued/running job, or release a terminal job.
 
     Returns:
         {"status": "released"}.
 
     Raises:
-        HTTPException with 409 if job not terminal.
         HTTPException with 410 if job expired.
         HTTPException with 404 if job not found.
     """
@@ -1778,20 +1800,11 @@ async def delete_job(job_id: str, job_table: Optional[JobTable] = Depends(_get_j
             },
         )
 
-    # Check if job is terminal
-    if status_dict["state"] not in ["succeeded", "failed"]:
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail={
-                "error": {
-                    "code": "validation.input",
-                    "message": "Job cannot be deleted in its current state",
-                    "detail": None,
-                }
-            },
-        )
+    dispatcher = getattr(request.app.state, 'dispatcher', None)
+    abort = getattr(dispatcher, 'abort', None) if dispatcher is not None else None
+    if callable(abort) and status_dict['state'] in ('queued', 'running'):
+        abort(job_id)
 
-    # Release job
     try:
         job_table.release(job_id)
     except KeyError:

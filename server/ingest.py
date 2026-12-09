@@ -12,6 +12,7 @@ from __future__ import annotations
 import glob
 import json
 import os
+import shutil
 import subprocess
 import tempfile
 import time
@@ -163,6 +164,25 @@ def _streaming_get_with_cap(
         raise IngestError(f"Download failed: {e}") from e
     except httpx.HTTPStatusError as e:
         raise IngestError(f"Download failed with status {e.response.status_code}") from e
+
+
+def _ytdlp_youtube_args(ytdlp_binary: str) -> list[str]:
+    """Common yt-dlp flags for YouTube ingest.
+
+    Default yt-dlp format is bestvideo+bestaudio, which fetches video
+    streams that YouTube often 403s without a JS runtime / PO token.
+    Transcription only needs audio. Enable Node for nsig/EJS (yt-dlp
+    2026+ enables only deno by default).
+    """
+    args = [ytdlp_binary, '--no-playlist', '--no-warnings', '-f', 'bestaudio/best']
+    node = shutil.which('node')
+    if node:
+        args.extend(['--js-runtimes', f'node:{node}'])
+    else:
+        args.extend(['--js-runtimes', 'node'])
+    # yt-dlp 2026+ nsig solver; without this, some videos 403 on media URLs.
+    args.extend(['--remote-components', 'ejs:github'])
+    return args
 
 
 def _run_subprocess(
@@ -433,13 +453,13 @@ def _ingest_youtube(
         )
 
     ytdlp_binary = config.ingest.ytdlp_binary
+    ytdlp_base = _ytdlp_youtube_args(ytdlp_binary)
 
     # Use yt-dlp to extract metadata and download
     # First, extract info without downloading to get title/description
     extract_cmd = [
-        ytdlp_binary,
-        "--dump-json",
-        "--no-warnings",
+        *ytdlp_base,
+        '--dump-json',
         youtube_url,
     ]
 
@@ -486,12 +506,10 @@ def _ingest_youtube(
 
     # Download with yt-dlp with size cap
     download_cmd = [
-        ytdlp_binary,
-        "--quiet",
-        "--no-warnings",
-        "--no-playlist",
-        "--max-filesize", str(config.runtime.max_fetch_bytes),
-        "-o", f"{input_dir}/{job_id}.%(ext)s",
+        *ytdlp_base,
+        '--quiet',
+        '--max-filesize', str(config.runtime.max_fetch_bytes),
+        '-o', f'{input_dir}/{job_id}.%(ext)s',
         youtube_url,
     ]
 

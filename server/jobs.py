@@ -305,8 +305,9 @@ class JobTable:
             job_id: The job ID.
 
         Returns:
-            {job_id, state, stage, progress, error, key_label} — ``error`` is
-            ONE flat object ``{code, message, detail}`` ( or None).
+            {job_id, state, stage, progress, error, key_label,
+            started_at, finished_at} — ``error`` is ONE flat object
+            ``{code, message, detail}`` (or None).
 
         Raises:
             KeyError: If job_id not found.
@@ -327,12 +328,14 @@ class JobTable:
             error = flat_error(job.error)
 
         return {
-            "job_id": job.id,
-            "state": job.state.value,
-            "stage": job.stage.value if job.stage else None,
-            "progress": job.progress,
-            "error": error,
-            "key_label": job.key_label,
+            'job_id': job.id,
+            'state': job.state.value,
+            'stage': job.stage.value if job.stage else None,
+            'progress': job.progress,
+            'error': error,
+            'key_label': job.key_label,
+            'started_at': job.started_at,
+            'finished_at': job.finished_at,
         }
 
     def list_jobs(self) -> list[Job]:

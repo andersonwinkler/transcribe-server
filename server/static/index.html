@@ -163,6 +163,7 @@
                 <h3>Job Progress</h3>
                 <span id="job-status">queued</span>
             </div>
+            <p class="progress-job-id">Job ID: <span id="progress-job-id"></span></p>
             <div class="progress-details">
                 <div class="progress-bar-container">
                     <div id="progress-bar" class="progress-bar"></div>
@@ -171,10 +172,11 @@
                     <span id="processed">0</span>ms / <span id="total">0</span>ms
                 </div>
                 <div id="progress-stage">Stage: queued</div>
+                <p id="progress-hint" class="progress-hint" style="display:none;"></p>
             </div>
             <div id="progress-error" class="progress-error" style="display:none;"></div>
             <button id="delete-job-btn" class="btn btn-danger" style="display:none;">
-                Delete Job
+                Cancel job
             </button>
         </div>
 
@@ -187,21 +189,14 @@
                 <p><strong>Started:</strong> <span id="result-started"></span></p>
                 <p><strong>Finished:</strong> <span id="result-finished"></span></p>
             </div>
+            <div id="result-error" class="progress-error" style="display:none;"></div>
 
             <!-- Artifacts -->
             <h4>Artifacts</h4>
             <div id="download-buttons">
             <div class="artifact-download" id="transcript-artifact" style="display:none;">
                 <h5>Transcript</h5>
-                <p>
-                    <label for="transcript-format-result">Format:</label>
-                    <select id="transcript-format-result">
-                        <option value="json">JSON</option>
-                        <option value="srt">SRT</option>
-                        <option value="vtt">WebVTT</option>
-                        <option value="txt">Plain Text</option>
-                    </select>
-                </p>
+                <p>Format: <span id="transcript-format-result"></span></p>
                 <button class="btn btn-download" onclick="downloadArtifact('transcript')">
                     Download Transcript
                 </button>
@@ -209,16 +204,7 @@
 
             <div class="artifact-download" id="ad-free-artifact" style="display:none;">
                 <h5>Ad-free Audio</h5>
-                <p>
-                    <label for="ad-free-format-result">Format:</label>
-                    <select id="ad-free-format-result">
-                        <option value="flac">FLAC</option>
-                        <option value="wav">WAV</option>
-                        <option value="aac">AAC</option>
-                        <option value="opus">Opus</option>
-                        <option value="mp3">MP3</option>
-                    </select>
-                </p>
+                <p>Format: <span id="ad-free-format-result"></span></p>
                 <button class="btn btn-download" onclick="downloadArtifact('ad_free_audio')">
                     Download Ad-free Audio
                 </button>
@@ -226,6 +212,7 @@
 
             <div class="artifact-download" id="original-artifact" style="display:none;">
                 <h5>Original Audio</h5>
+                <p>Format: <span id="original-format-result"></span></p>
                 <button class="btn btn-download" onclick="downloadArtifact('original_audio')">
                     Download Original Audio
                 </button>

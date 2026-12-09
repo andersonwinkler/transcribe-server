@@ -295,24 +295,31 @@ def create_app(
     # and can never shadow /api routes regardless of registration order.
     # ============================================================================
 
-    static_dir = Path(__file__).parent / "static"
+    static_dir = Path(__file__).parent / 'static'
+    _no_store = {'Cache-Control': 'no-store'}
     if static_dir.is_dir():
 
-        @app.get("/", include_in_schema=False)
-        @app.get("/index.html", include_in_schema=False)
+        @app.get('/', include_in_schema=False)
+        @app.get('/index.html', include_in_schema=False)
         async def index_page() -> FileResponse:
             """Serve the Web UI entry page (relative asset refs,)."""
-            return FileResponse(static_dir / "index.html", media_type="text/html")
+            return FileResponse(
+                static_dir / 'index.html', media_type='text/html', headers=_no_store
+            )
 
-        @app.get("/app.js", include_in_schema=False)
+        @app.get('/app.js', include_in_schema=False)
         async def app_js() -> FileResponse:
             """Serve the Web UI script."""
-            return FileResponse(static_dir / "app.js", media_type="text/javascript")
+            return FileResponse(
+                static_dir / 'app.js', media_type='text/javascript', headers=_no_store
+            )
 
-        @app.get("/style.css", include_in_schema=False)
+        @app.get('/style.css', include_in_schema=False)
         async def style_css() -> FileResponse:
             """Serve the Web UI stylesheet."""
-            return FileResponse(static_dir / "style.css", media_type="text/css")
+            return FileResponse(
+                static_dir / 'style.css', media_type='text/css', headers=_no_store
+            )
 
     # Note: Routes are added directly to the app above.
     # The app is fully configured and ready to use.

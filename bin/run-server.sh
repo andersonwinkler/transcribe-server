@@ -43,5 +43,7 @@ if [[ -z "$PY" ]]; then
 fi
 
 # WorkingDirectory matters: `python -m server` resolves the package here.
+# Put the venv first on PATH so ingest finds venv yt-dlp (not a system binary).
+export PATH="$(dirname "$PY"):${PATH}"
 cd "$ROOT"
 exec "$PY" -m server --config "$CONFIG" "$@"

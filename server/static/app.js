@@ -17,8 +17,10 @@ const els = {
     inputTypeRadios: document.querySelectorAll('input[name="input-type"]'),
     dropZone: document.getElementById('drop-zone'),
     fileInput: document.getElementById('file-input'),
-    urlInput: document.getElementById('url-input'),
-    youtubeInput: document.getElementById('youtube-input'),
+    urlInputGroup: document.getElementById('url-input'),
+    youtubeInputGroup: document.getElementById('youtube-input'),
+    urlInput: document.getElementById('url'),
+    youtubeInput: document.getElementById('youtube'),
     modelSelect: document.getElementById('model-select'),
     modelOptions: document.getElementById('model-options'),
     modelOptionsContainer: document.getElementById('model-options-container'),
@@ -37,6 +39,8 @@ const els = {
     processed: document.getElementById('processed'),
     total: document.getElementById('total'),
     progressStage: document.getElementById('progress-stage'),
+    progressHint: document.getElementById('progress-hint'),
+    progressJobId: document.getElementById('progress-job-id'),
     progressError: document.getElementById('progress-error'),
     deleteJobBtn: document.getElementById('delete-job-btn'),
     resultSection: document.getElementById('result-section'),
@@ -44,11 +48,13 @@ const els = {
     resultState: document.getElementById('result-state'),
     resultStarted: document.getElementById('result-started'),
     resultFinished: document.getElementById('result-finished'),
+    resultError: document.getElementById('result-error'),
     transcriptArtifact: document.getElementById('transcript-artifact'),
     transcriptFormatResult: document.getElementById('transcript-format-result'),
     adFreeArtifact: document.getElementById('ad-free-artifact'),
     adFreeFormatResult: document.getElementById('ad-free-format-result'),
     originalArtifact: document.getElementById('original-artifact'),
+    originalFormatResult: document.getElementById('original-format-result'),
     adSpansSection: document.getElementById('ad-spans-section'),
     adSpans: document.getElementById('ad-spans'),
     newJobBtn: document.getElementById('new-job-btn'),
@@ -56,6 +62,8 @@ const els = {
 
 let currentJobId = null;
 let pollInterval = null;
+let pollFailures = 0;
+let availableModels = [];
 
 // ============================================================================
 // API Key Gate
@@ -186,6 +194,7 @@ async function init() {
     if (!authNeeded) {
         showApp();
         await fetchModels();
+        resumeSavedJob();
         return;
     }
 
@@ -209,6 +218,15 @@ async function init() {
     }
     showApp();
     await fetchModels();
+    resumeSavedJob();
+}
+
+function resumeSavedJob() {
+    if (!currentJobId) {
+        return;
+    }
+    els.progressSection.style.display = 'block';
+    startPolling();
 }
 
 // ============================================================================
@@ -271,22 +289,33 @@ async function fetchModels() {
     try {
         const response = await apiFetch('/models');
         const models = await response.json();
+        availableModels = Array.isArray(models) ? models : [];
 
-        // Populate model select
         els.modelSelect.innerHTML = '';
-        models.forEach(model => {
+        if (availableModels.length === 0) {
+            els.modelSelect.disabled = true;
+            els.modelSelect.innerHTML = '<option value="" disabled selected>No models available</option>';
+            els.submitBtn.disabled = true;
+            return;
+        }
+
+        availableModels.forEach(model => {
             const option = document.createElement('option');
             option.value = model.id;
             option.textContent = `${model.family}/${model.variant}`;
             els.modelSelect.appendChild(option);
         });
 
-        // Enable submit button once models are loaded
-        els.submitBtn.disabled = false;
+        els.modelSelect.disabled = false;
+        await handleModelChange();
+        updateSubmitState();
 
     } catch (error) {
         console.error('Failed to fetch models:', error);
+        availableModels = [];
+        els.modelSelect.disabled = true;
         els.modelSelect.innerHTML = '<option value="" disabled selected>Error loading models</option>';
+        els.submitBtn.disabled = true;
     }
 }
 
@@ -306,8 +335,47 @@ function setupEventListeners() {
     els.fileInput.addEventListener('change', () => {
         if (els.fileInput.files.length > 0) {
             els.dropZone.classList.add('has-file');
+        } else {
+            els.dropZone.classList.remove('has-file');
+        }
+        updateSubmitState();
+    });
+
+    ['dragenter', 'dragover'].forEach((eventName) => {
+        els.dropZone.addEventListener(eventName, (event) => {
+            event.preventDefault();
+            event.stopPropagation();
+            els.dropZone.classList.add('has-file');
+        });
+    });
+    ['dragleave', 'drop'].forEach((eventName) => {
+        els.dropZone.addEventListener(eventName, (event) => {
+            event.preventDefault();
+            event.stopPropagation();
+            if (eventName === 'dragleave' && !els.fileInput.files.length) {
+                els.dropZone.classList.remove('has-file');
+            }
+        });
+    });
+    els.dropZone.addEventListener('drop', (event) => {
+        const files = event.dataTransfer && event.dataTransfer.files;
+        if (files && files.length) {
+            els.fileInput.files = files;
+            els.dropZone.classList.add('has-file');
+            updateSubmitState();
         }
     });
+    const browseLink = els.dropZone.querySelector('.browse-link');
+    if (browseLink) {
+        browseLink.addEventListener('click', (event) => {
+            event.preventDefault();
+            event.stopPropagation();
+            els.fileInput.click();
+        });
+    }
+
+    els.urlInput.addEventListener('input', updateSubmitState);
+    els.youtubeInput.addEventListener('input', updateSubmitState);
 
     // Model selection change
     els.modelSelect.addEventListener('change', handleModelChange);
@@ -317,16 +385,13 @@ function setupEventListeners() {
         toggleTranscriptFormat(els.outputTranscript.checked);
     });
 
-    // Audio output (ad-free or original) controls audio format visibility
-    const syncAudioFormatVisibility = () => {
-        toggleAdFreeFormat(els.outputAdFree.checked || els.outputOriginal.checked);
-    };
-    els.outputAdFree.addEventListener('change', syncAudioFormatVisibility);
-    els.outputOriginal.addEventListener('change', syncAudioFormatVisibility);
+    els.outputAdFree.addEventListener('change', () => {
+        toggleAdFreeFormat(els.outputAdFree.checked);
+    });
 
     // Initial visibility matches checkbox defaults
     toggleTranscriptFormat(els.outputTranscript.checked);
-    syncAudioFormatVisibility();
+    toggleAdFreeFormat(els.outputAdFree.checked);
 
     // Submit button
     els.submitBtn.addEventListener('click', handleSubmit);
@@ -339,22 +404,60 @@ function setupEventListeners() {
 }
 
 function handleInputTypeChange(type) {
-    // Hide all input groups
-    els.urlInput.style.display = 'none';
-    els.youtubeInput.style.display = 'none';
+    els.urlInputGroup.style.display = 'none';
+    els.youtubeInputGroup.style.display = 'none';
+    els.dropZone.style.display = 'none';
 
-    // Show selected input group
     if (type === 'url') {
-        els.urlInput.style.display = 'block';
+        els.urlInputGroup.style.display = 'block';
     } else if (type === 'youtube') {
-        els.youtubeInput.style.display = 'block';
+        els.youtubeInputGroup.style.display = 'block';
     } else {
-        // File (default)
         els.dropZone.style.display = 'block';
     }
+    updateSubmitState();
+}
 
-    // Update drop zone visibility
-    els.dropZone.style.display = type === 'file' ? 'block' : 'none';
+function selectedModel() {
+    return availableModels.find(m => m.id === els.modelSelect.value) || null;
+}
+
+function updateSubmitState() {
+    const inputType = document.querySelector('input[name="input-type"]:checked')?.value;
+    const hasFile = els.fileInput.files.length > 0;
+    const hasUrl = els.urlInput.value.trim() !== '';
+    const hasYoutube = els.youtubeInput.value.trim() !== '';
+    const hasInput = (inputType === 'file' && hasFile)
+        || (inputType === 'url' && hasUrl)
+        || (inputType === 'youtube' && hasYoutube);
+    els.submitBtn.disabled = !(hasInput && els.modelSelect.value);
+}
+
+function timestampsFor(model, transcriptFormat) {
+    const kinds = (model && model.capabilities && model.capabilities.timestamp_kinds) || [];
+    const fmt = (transcriptFormat || 'json').toLowerCase();
+    const prefer = (fmt === 'srt' || fmt === 'vtt')
+        ? ['segment', 'word', 'token']
+        : ['segment', 'token', 'word', 'none'];
+    for (const kind of prefer) {
+        if (kinds.includes(kind)) return kind;
+    }
+    return kinds[0] || 'none';
+}
+
+function collectModelOptions() {
+    const modelOptions = {};
+    els.modelOptionsContainer.querySelectorAll('[name]').forEach(input => {
+        if (input.type === 'checkbox') {
+            modelOptions[input.name] = input.checked;
+        } else if (input.type === 'number') {
+            const n = parseInt(input.value, 10);
+            if (!Number.isNaN(n)) modelOptions[input.name] = n;
+        } else {
+            modelOptions[input.name] = input.value;
+        }
+    });
+    return modelOptions;
 }
 
 // ============================================================================
@@ -362,29 +465,21 @@ function handleInputTypeChange(type) {
 // ============================================================================
 
 async function handleModelChange() {
-    const modelId = els.modelSelect.value;
-    const response = await apiFetch(`/models`);
-    const models = await response.json();
-    const model = models.find(m => m.id === modelId);
-
+    const model = selectedModel();
     if (!model) {
+        updateSubmitState();
         return;
     }
 
-    // Show/hide model options section
     if (model.model_options && Object.keys(model.model_options).length > 0) {
         els.modelOptions.style.display = 'block';
         generateModelOptions(model.model_options);
     } else {
         els.modelOptions.style.display = 'none';
+        els.modelOptionsContainer.innerHTML = '';
     }
 
-    // Enable/disable submit button
-    const hasFile = els.fileInput.files.length > 0;
-    const hasUrl = els.urlInput.value.trim() !== '';
-    const hasYoutube = els.youtubeInput.value.trim() !== '';
-    const hasInput = (hasFile || hasUrl || hasYoutube) && modelId;
-    els.submitBtn.disabled = !hasInput;
+    updateSubmitState();
 }
 
 function generateModelOptions(modelOptions) {
@@ -466,35 +561,35 @@ async function handleSubmit() {
     const inputType = document.querySelector('input[name="input-type"]:checked').value;
     const removeAds = els.removeAds.checked;
 
-    // Build outputs list (server expects LIST of allowed literals: "transcript", "audio", "ad_detection")
+    // Build outputs list (server literals: transcript, audio, original_audio, ad_detection)
     const outputs = [];
     if (els.outputTranscript.checked) outputs.push('transcript');
-    if (els.outputAdFree.checked || els.outputOriginal.checked) outputs.push('audio');
+    if (els.outputAdFree.checked) outputs.push('audio');
+    if (els.outputOriginal.checked) outputs.push('original_audio');
+    if (outputs.length === 0) {
+        alert('Select at least one output (transcript, ad-free audio, or original audio)');
+        return;
+    }
 
     const transcriptFormat = els.transcriptFormat.value;
     const audioFormat = els.adFreeFormat.value;
-    // srt/vtt need timestamps ≠ none; segment is the UI default.
-    const timestamps = 'segment';
+    const timestamps = timestampsFor(selectedModel(), transcriptFormat);
 
     // Build job_options (nested under JobCreateRequest)
     const jobOptions = {
         remove_ads: removeAds,
-        outputs: outputs,  // List[Literal["transcript", "audio", "ad_detection"]]
+        outputs: outputs,
         timestamps,
     };
     if (els.outputTranscript.checked) {
         jobOptions.transcript_format = transcriptFormat;
     }
-    if (els.outputAdFree.checked || els.outputOriginal.checked) {
+    if (els.outputAdFree.checked) {
         jobOptions.audio_format = audioFormat;
     }
 
-    // Add model options nested under job_options
-    const modelOptions = {};
-    els.modelOptionsContainer.querySelectorAll('[name]').forEach(input => {
-        modelOptions[input.name] = input.value;
-    });
-    jobOptions.model_options = modelOptions;
+    jobOptions.model_options = collectModelOptions();
+    const modelOptions = jobOptions.model_options;
 
     // Build input (REAL handler contract: input.kind + file/url/youtube properties)
     let input = { kind: inputType };
@@ -511,9 +606,19 @@ async function handleSubmit() {
             size: file.size,
         };
     } else if (inputType === 'url') {
-        input.url = els.urlInput.value.trim();
+        const url = els.urlInput.value.trim();
+        if (!url) {
+            alert('Please enter an audio URL');
+            return;
+        }
+        input.url = url;
     } else if (inputType === 'youtube') {
-        input.youtube = els.youtubeInput.value.trim();
+        const youtube = els.youtubeInput.value.trim();
+        if (!youtube) {
+            alert('Please enter a YouTube URL');
+            return;
+        }
+        input.youtube = youtube;
     }
 
     try {
@@ -529,9 +634,6 @@ async function handleSubmit() {
             const formData = new FormData();
             formData.append('file', els.fileInput.files[0]);
             formData.append('model', modelId);
-            // 'outputs': comma-separated list restricted to the server's
-            // allowed values ('transcript', 'audio', 'ad_detection').
-            // UI ad-free/original audio both request the 'audio' output.
             if (outputs.length > 0) formData.append('outputs', outputs.join(','));
             formData.append('remove_ads', String(jobOptions.remove_ads));
             formData.append('timestamps', timestamps);
@@ -539,7 +641,7 @@ async function handleSubmit() {
             if (els.outputTranscript.checked) {
                 formData.append('transcript_format', transcriptFormat);
             }
-            if (els.outputAdFree.checked || els.outputOriginal.checked) {
+            if (els.outputAdFree.checked) {
                 formData.append('audio_format', audioFormat);
             }
             body = formData;
@@ -558,21 +660,19 @@ async function handleSubmit() {
         });
 
         if (!response.ok) {
-            const error = await response.json();
-            throw new Error(error.error?.message || 'Job submission failed');
+            throw await apiError(response, 'Job submission failed');
         }
 
         const data = await response.json();
         const jobId = data.job_id;
 
-        // Save and start polling
         currentJobId = jobId;
         localStorage.setItem(STORAGE_JOB_ID, jobId);
-        startPolling();
-
-        // Show progress section
-        resetUI();
+        els.resultSection.style.display = 'none';
+        els.progressError.style.display = 'none';
+        els.progressBar.style.width = '0%';
         els.progressSection.style.display = 'block';
+        startPolling();
 
     } catch (error) {
         console.error('Job submission error:', error);
@@ -591,6 +691,7 @@ function startPolling() {
         clearInterval(pollInterval);
     }
 
+    pollFailures = 0;
     pollInterval = setInterval(pollJob, 2000); // Poll every 2 seconds
     pollJob(); // Initial poll
 }
@@ -602,11 +703,28 @@ async function pollJob() {
 
     try {
         const response = await apiFetch(`/jobs/${currentJobId}`);
+        if (!response.ok) {
+            if (response.status === 404 || response.status === 410) {
+                stopPolling();
+                localStorage.removeItem(STORAGE_JOB_ID);
+                const gone = await apiError(response, 'Job is gone');
+                els.progressError.textContent = gone.message;
+                els.progressError.style.display = 'block';
+                els.deleteJobBtn.style.display = 'none';
+                currentJobId = null;
+                return;
+            }
+            pollFailures += 1;
+            if (pollFailures >= 5) {
+                throw await apiError(response, 'Job status unavailable');
+            }
+            return;
+        }
+        pollFailures = 0;
         const job = await response.json();
 
         updateProgress(job);
 
-        // Check for completion or error
         if (job.state === 'succeeded' || job.state === 'failed' || job.state === 'expired') {
             stopPolling();
             showResult(job);
@@ -614,9 +732,16 @@ async function pollJob() {
 
     } catch (error) {
         console.error('Job polling error:', error);
-        // 401s are handled centrally in apiFetch (stored key dropped, gate
-        // re-shown); anything else just stops the poll loop.
-        stopPolling();
+        if (error.message === 'Invalid API key') {
+            stopPolling();
+            return;
+        }
+        pollFailures += 1;
+        if (pollFailures >= 5) {
+            stopPolling();
+            els.progressError.textContent = error.message || 'Lost contact with the server while polling';
+            els.progressError.style.display = 'block';
+        }
     }
 }
 
@@ -628,25 +753,36 @@ function stopPolling() {
 }
 
 function updateProgress(job) {
-    // Update status
     els.jobStatus.textContent = job.state;
-    els.progressStage.textContent = `Stage: ${job.stage || 'queued'}`;
-
-    // Update progress bar
-    if (job.progress && job.progress.processed_ms !== null && job.progress.total_ms !== null) {
-        const processed = job.progress.processed_ms;
-        const total = job.progress.total_ms;
-        const percent = total > 0 ? Math.round((processed / total) * 100) : 0;
-        els.progressBar.style.width = `${percent}%`;
-        els.processed.textContent = processed;
-        els.total.textContent = total;
-    } else {
-        els.progressBar.style.width = '0%';
-        els.processed.textContent = '0';
-        els.total.textContent = '0';
+    const stage = job.stage || 'queued';
+    els.progressStage.textContent = `Stage: ${stage}`;
+    if (els.progressJobId) {
+        els.progressJobId.textContent = job.job_id || currentJobId || '';
     }
 
-    // Show error if present
+    const processed = job.progress ? job.progress.processed_ms : null;
+    const total = job.progress ? job.progress.total_ms : null;
+    const hasMs = processed !== null && processed !== undefined
+        && total !== null && total !== undefined;
+    const percent = hasMs && total > 0 ? Math.round((processed / total) * 100) : 0;
+    const isRunning = job.state === 'queued' || job.state === 'running';
+    const indeterminate = isRunning && percent === 0;
+
+    els.progressBar.classList.toggle('indeterminate', indeterminate);
+    els.progressBar.style.width = indeterminate ? '100%' : `${percent}%`;
+    els.processed.textContent = hasMs ? processed : '0';
+    els.total.textContent = hasMs ? total : '0';
+
+    if (els.progressHint) {
+        if (indeterminate && (stage === 'transcribe' || stage === 'queued' || !job.stage)) {
+            els.progressHint.textContent =
+                'Transcription progress is coarse (0% until the model finishes). Long models such as Qwen can sit here for minutes without the bar moving.';
+            els.progressHint.style.display = 'block';
+        } else {
+            els.progressHint.style.display = 'none';
+        }
+    }
+
     if (job.error) {
         els.progressError.textContent = `Error: ${JSON.stringify(job.error)}`;
         els.progressError.style.display = 'block';
@@ -654,8 +790,7 @@ function updateProgress(job) {
         els.progressError.style.display = 'none';
     }
 
-    // Show delete button for running jobs
-    const isRunning = job.state === 'queued' || job.state === 'running';
+    els.deleteJobBtn.textContent = isRunning ? 'Cancel job' : 'Delete job';
     els.deleteJobBtn.style.display = isRunning ? 'block' : 'none';
 }
 
@@ -664,10 +799,17 @@ function updateProgress(job) {
 // ============================================================================
 
 // Artifact manifest from GET /jobs/{id}/result: kind ('transcript' /
-// 'ad_free_audio') -> artifact NAME. The manifest is the ONLY source of
-// artifact names: /artifacts/{name} accepts exactly the basenames listed
-// in the result document; the API has no format query parameter.
+// 'ad_free_audio' / 'original_audio') -> artifact NAME. The manifest is
+// the ONLY source of artifact names.
 let artifactManifest = {};
+
+function formatJobError(err) {
+    if (!err) return '';
+    if (typeof err === 'string') return err;
+    const code = err.code || '';
+    const message = err.message || JSON.stringify(err);
+    return [code, message].filter(Boolean).join(' — ');
+}
 
 async function showResult(job) {
     els.progressSection.style.display = 'none';
@@ -684,9 +826,18 @@ async function showResult(job) {
     els.adFreeArtifact.style.display = 'none';
     els.originalArtifact.style.display = 'none';
     els.adSpansSection.style.display = 'none';
+    if (els.resultError) {
+        els.resultError.style.display = 'none';
+        els.resultError.textContent = '';
+    }
     artifactManifest = {};
 
     if (job.state !== 'succeeded') {
+        if (els.resultError) {
+            const text = formatJobError(job.error) || `Job ${job.state}`;
+            els.resultError.textContent = text;
+            els.resultError.style.display = 'block';
+        }
         return;
     }
 
@@ -705,13 +856,20 @@ async function showResult(job) {
             if (type === 'transcript') {
                 artifactManifest.transcript = name;
                 els.transcriptArtifact.style.display = 'block';
-                els.transcriptFormatResult.value =
-                    (name.split('.').pop() || '').toUpperCase();
+                els.transcriptFormatResult.textContent =
+                    (name.split('.').pop() || 'json').toUpperCase();
             } else if (type === 'ad_free_audio') {
                 artifactManifest.ad_free_audio = name;
                 els.adFreeArtifact.style.display = 'block';
-                els.adFreeFormatResult.value =
+                els.adFreeFormatResult.textContent =
                     (name.split('.').pop() || '').toUpperCase();
+            } else if (type === 'original_audio') {
+                artifactManifest.original_audio = name;
+                els.originalArtifact.style.display = 'block';
+                if (els.originalFormatResult) {
+                    els.originalFormatResult.textContent =
+                        (name.split('.').pop() || '').toUpperCase();
+                }
             }
         }
 
@@ -721,14 +879,22 @@ async function showResult(job) {
             els.adSpans.textContent = JSON.stringify(result.ad_spans, null, 2);
         }
 
-        // Surface a flat result-level error if the server attached one.
-        if (result.error) {
-            els.progressError.textContent = `Error: ${result.error.code || ''} ${result.error.message || ''}`.trim();
-            els.progressError.style.display = 'block';
+        if (result.error && els.resultError) {
+            els.resultError.textContent = formatJobError(result.error);
+            els.resultError.style.display = 'block';
+        }
+        const shown = Object.keys(artifactManifest).length > 0;
+        if (!shown && els.resultError && !els.resultError.textContent) {
+            els.resultError.textContent = 'Job succeeded but no downloadable artifacts were returned.';
+            els.resultError.style.display = 'block';
         }
     } catch (error) {
-        if (error.message === 'Invalid API key') return;  // gate already re-shown
+        if (error.message === 'Invalid API key') return;
         console.error('Result load error:', error);
+        if (els.resultError) {
+            els.resultError.textContent = error.message || 'Failed to load job result';
+            els.resultError.style.display = 'block';
+        }
     }
 }
 
@@ -741,7 +907,7 @@ async function deleteJob() {
         return;
     }
 
-    if (!confirm('Delete this job? Results will be lost.')) {
+    if (!confirm('Cancel this job? In-progress work will be discarded.')) {
         return;
     }
 
@@ -755,11 +921,15 @@ async function deleteJob() {
             localStorage.removeItem(STORAGE_JOB_ID);
             currentJobId = null;
             resetUI();
+            return;
         }
-
+        const err = await response.json().catch(() => ({}));
+        const message = err.error?.message || `Cancel failed (${response.status})`;
+        throw new Error(message);
     } catch (error) {
         console.error('Delete job error:', error);
-        alert('Failed to delete job');
+        if (error.message === 'Invalid API key') return;
+        alert(error.message || 'Failed to cancel job');
     }
 }
 
@@ -769,10 +939,6 @@ async function downloadArtifact(kind) {
     }
 
     try {
-        // Manifest-driven: GET /jobs/{id}/result lists artifacts by NAME;
-        // the download route is /jobs/{id}/artifacts/{name} (name = the
-        // manifest basename — the only token the route accepts). The old
-        // format-query variant never existed server-side.
         let name = artifactManifest[kind];
         if (!name) {
             const resultResponse = await apiFetch(`/jobs/${currentJobId}/result`);
@@ -792,9 +958,6 @@ async function downloadArtifact(kind) {
         }
 
         const url = `/jobs/${currentJobId}/artifacts/${encodeURIComponent(name)}`;
-
-        // apiFetch prefixes API_BASE and attaches the Authorization header
-        // (artifact downloads are an auth-protected API endpoint).
         const response = await apiFetch(url);
         if (!response.ok) {
             throw await apiError(response, `Failed to download ${kind}`);
@@ -802,18 +965,17 @@ async function downloadArtifact(kind) {
 
         const blob = await response.blob();
         const blobUrl = URL.createObjectURL(blob);
-
         const a = document.createElement('a');
         a.href = blobUrl;
         a.download = name;
         document.body.appendChild(a);
         a.click();
         document.body.removeChild(a);
-
         URL.revokeObjectURL(blobUrl);
 
     } catch (error) {
         console.error('Download error:', error);
+        if (error.message === 'Invalid API key') return;
         alert(error.message || 'Failed to download artifact');
     }
 }
@@ -826,7 +988,14 @@ function resetUI() {
     els.resultSection.style.display = 'none';
     els.progressSection.style.display = 'none';
     els.progressBar.style.width = '0%';
+    els.progressBar.classList.remove('indeterminate');
     els.progressError.style.display = 'none';
+    els.dropZone.classList.remove('has-file');
+    if (els.resultError) {
+        els.resultError.style.display = 'none';
+        els.resultError.textContent = '';
+    }
+    pollFailures = 0;
     els.deleteJobBtn.style.display = 'none';
     
     // Clear inputs (the API key is gate-managed and survives new jobs)
@@ -836,6 +1005,7 @@ function resetUI() {
     localStorage.removeItem(STORAGE_JOB_ID);
     currentJobId = null;
     stopPolling();
+    updateSubmitState();
 }
 
 // ============================================================================

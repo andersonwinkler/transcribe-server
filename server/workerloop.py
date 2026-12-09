@@ -19,7 +19,9 @@ Job payload ``J`` (contract shared with the dispatcher)::
      "input_path": str (== input_ref when kind=="file", "" otherwise;
        payloads lacking input_kind are legacy file jobs — input_path only),
      "output_dir": str (exists), "formats": list[str] (ad-free-audio fmts),
-     "ad_free_basename": str, "transcript_format": "json"|"srt"|"vtt"|None,
+     "ad_free_basename": str, "include_original_audio": bool,
+     "original_audio_basename": str,
+     "transcript_format": "json"|"srt"|"vtt"|None,
      "remove_ads": bool, "model_options": dict, "ad_context": str|None,
      "youtube_meta": {"title","description"}|None, "artifacts_base": str,
      "model_id": str, "descriptor_path": str (models_dir/<model_id>.json —
@@ -34,7 +36,10 @@ Job payload ``J`` (contract shared with the dispatcher)::
        defaults),
      "llm_config": dict (config.llm snapshot + detect_prompts
        {descriptor_prompt, config_prompt} — consumed by the detect stage;
-       remove_ads=true without a usable endpoint fails fast, WP5)}
+       remove_ads=true without a usable endpoint fails fast, WP5),
+     "ingest_config": dict (ytdlp_binary, max_fetch_bytes,
+       optional generic_name_patterns — used by default_stage_fn instead of
+       Config() defaults)}
 
 Loop-internal (NOT dispatcher contract): after the ingest/normalize pre-steps
 the job dict handed to the stages carries "normalized_path" — the 16 kHz mono
@@ -132,8 +137,9 @@ NORMALIZE_SAMPLE_RATE_HZ = 16_000
 META_SCHEMA_VERSION = 1
 
 #: Artifact ``type`` values in the meta manifest (the API's ``type`` field).
-ARTIFACT_TYPE_TRANSCRIPT = "transcript"
-ARTIFACT_TYPE_AD_FREE_AUDIO = "ad_free_audio"
+ARTIFACT_TYPE_TRANSCRIPT = 'transcript'
+ARTIFACT_TYPE_AD_FREE_AUDIO = 'ad_free_audio'
+ARTIFACT_TYPE_ORIGINAL_AUDIO = 'original_audio'
 
 #: Worker-side fallbacks for the artifact naming contract (see module
 #: docstring). The dispatcher always pins both keys; these apply only to
@@ -419,6 +425,40 @@ def _default_transcribe_with_runtime(runtime: _ModelRuntime) -> TranscribeFn:
 # WP3: normalize-for-ASR helpers (cut/render always stay on the original)
 # --------------------------------------------------------------------------- #
 
+def _config_for_ingest(J: dict[str, Any]) -> Any:
+    """Build a Config from the payload ingest/llm snapshots (not Config())."""
+    from .config import Config, IngestConfig, LLMConfig, RuntimeConfig
+
+    snap = dict(J.get('ingest_config') or {})
+    llm = dict(J.get('llm_config') or {})
+    ingest_kwargs: dict[str, Any] = {}
+    binary = snap.get('ytdlp_binary')
+    if binary:
+        ingest_kwargs['ytdlp_binary'] = str(binary)
+    patterns = snap.get('generic_name_patterns')
+    if isinstance(patterns, list) and patterns:
+        ingest_kwargs['generic_name_patterns'] = [str(p) for p in patterns]
+    runtime_kwargs: dict[str, Any] = {}
+    max_fetch = snap.get('max_fetch_bytes')
+    if max_fetch is not None:
+        try:
+            runtime_kwargs['max_fetch_bytes'] = int(max_fetch)
+        except (TypeError, ValueError):
+            pass
+    llm_kwargs: dict[str, Any] = {}
+    chars = llm.get('context_max_chars')
+    if chars is not None:
+        try:
+            llm_kwargs['context_max_chars'] = int(chars)
+        except (TypeError, ValueError):
+            pass
+    return Config(
+        ingest=IngestConfig(**ingest_kwargs) if ingest_kwargs else IngestConfig(),
+        runtime=RuntimeConfig(**runtime_kwargs) if runtime_kwargs else RuntimeConfig(),
+        llm=LLMConfig(**llm_kwargs) if llm_kwargs else LLMConfig(),
+    )
+
+
 def default_normalize_fn(J: dict[str, Any], dest_dir: str) -> str:
     """Default normalize: lazily call the public ``ingest.normalize()`` API.
 
@@ -426,16 +466,14 @@ def default_normalize_fn(J: dict[str, Any], dest_dir: str) -> str:
     input dir and writes ``<jobdir>/normalized.wav`` (16 kHz mono PCM). The
     loop stages the original into that layout first (file inputs are
     hard-linked, url/youtube inputs are already staged there by
-    ``default_stage_fn``). ``Config()`` is passed only because the public
-    signature requires one — ``normalize`` itself consumes no config values,
-    so the worker stays Config-independent.
+    ``default_stage_fn``). The Config is the payload snapshot; normalize
+    itself consumes no ingest knobs.
     """
     from . import ingest  # lazy: tests inject normalize_fn
-    from .config import Config
     from .jobdirs import JobDirs
 
-    job_id = str(J.get("job_id") or "job")
-    return str(ingest.normalize(Config(), JobDirs(dest_dir), job_id))
+    job_id = str(J.get('job_id') or 'job')
+    return str(ingest.normalize(_config_for_ingest(J), JobDirs(dest_dir), job_id))
 
 
 def _needs_normalize(path: str) -> bool:
@@ -500,25 +538,30 @@ def default_stage_fn(J: dict[str, Any], dest_dir: str) -> str:
     ``JobErrorException`` from ingest propagates unchanged for mapping.
     """
     from . import ingest  # lazy: tests inject stage_fn and never touch network
-    from .config import Config
     from .jobdirs import JobDirs
 
-    kind = str(J.get("input_kind") or "").lower()
-    ref = str(J.get("input_ref") or "")
-    if kind == "url":
-        input_spec: dict[str, Any] = {"kind": "url", "url": ref}
-    elif kind == "youtube":
-        input_spec = {"kind": "youtube", "youtube": ref}
+    kind = str(J.get('input_kind') or '').lower()
+    ref = str(J.get('input_ref') or '')
+    if kind == 'url':
+        input_spec: dict[str, Any] = {'kind': 'url', 'url': ref}
+    elif kind == 'youtube':
+        input_spec = {'kind': 'youtube', 'youtube': ref}
     else:
         raise JobErrorException(
             JobError(
                 code=JobErrorCode.VALIDATION_INPUT,
-                message=f"input_kind {kind!r} requires no staging",
-                detail="default_stage_fn handles url/youtube only",
+                message=f'input_kind {kind!r} requires no staging',
+                detail='default_stage_fn handles url/youtube only',
             )
         )
-    job_id = str(J.get("job_id") or "job")
-    result = ingest.ingest(Config(), JobDirs(dest_dir), job_id, input_spec)
+    job_id = str(J.get('job_id') or 'job')
+    result = ingest.ingest(_config_for_ingest(J), JobDirs(dest_dir), job_id, input_spec)
+    ctx = result.context if isinstance(result.context, dict) else {}
+    provenance = result.provenance if isinstance(result.provenance, dict) else {}
+    title = str(ctx.get('title') or provenance.get('title') or '')
+    description = str(ctx.get('description') or '')
+    if title or description:
+        J['youtube_meta'] = {'title': title, 'description': description}
     return str(result.local_path)
 
 
@@ -612,38 +655,32 @@ def default_detect_fn(
 # context resolution
 # --------------------------------------------------------------------------- #
 
-_GENERIC_CFG: Any = None
-
-
-def _is_generic_filename(name: str | Path) -> bool:
-    """Generic-name check via the canonical config patterns ()."""
-    global _GENERIC_CFG
+def _is_generic_filename(name: str | Path, J: dict[str, Any] | None = None) -> bool:
+    """Generic-name check via payload ingest patterns, else Config defaults."""
     try:
-        from.config import Config, IngestConfig
+        from .config import IngestConfig
 
-        if _GENERIC_CFG is None:
-            _GENERIC_CFG = Config()
-        return IngestConfig.is_generic_name(name, _GENERIC_CFG)
+        return IngestConfig.is_generic_name(name, _config_for_ingest(J or {}))
     except Exception:
         return False
 
 
 def resolve_detect_context(J: dict[str, Any]) -> str | None:
-    """ priority: ad_context -> youtube_meta title+desc -> non-generic
+    """priority: ad_context -> youtube_meta title+desc -> non-generic
     filename -> omit (None)."""
-    ad_ctx = J.get("ad_context")
+    ad_ctx = J.get('ad_context')
     if isinstance(ad_ctx, str) and ad_ctx.strip():
         return ad_ctx.strip()
 
-    yt = J.get("youtube_meta")
+    yt = J.get('youtube_meta')
     if isinstance(yt, dict):
         combined = f"{yt.get('title') or ''}\n{yt.get('description') or ''}".strip()
         if combined:
             return combined
 
-    input_path = J.get("input_path")
+    input_path = J.get('input_path')
     if input_path:
-        if not _is_generic_filename(str(input_path)):
+        if not _is_generic_filename(str(input_path), J):
             return Path(str(input_path)).stem
     return None
 
@@ -1039,8 +1076,25 @@ def _run_stages(
             )
             if os.path.isfile(rendered):
                 artifacts.append((os.path.abspath(rendered), ARTIFACT_TYPE_AD_FREE_AUDIO))
-        timings["cut_ms"] = _elapsed_ms(started)
-        progress("cut", total_ms, total_ms)
+        timings['cut_ms'] = _elapsed_ms(started)
+        progress('cut', total_ms, total_ms)
+
+    if J.get('include_original_audio'):
+        src = str(original_path or '')
+        if not src or not os.path.isfile(src):
+            raise JobErrorException(
+                JobError(
+                    code=JobErrorCode.RENDER_FAILED,
+                    message='Original media is missing; cannot copy original_audio',
+                    detail=f'original_path={src!r}',
+                )
+            )
+        ext = os.path.splitext(src)[1] or '.bin'
+        basename = str(J.get('original_audio_basename') or f'{J.get("job_id") or "job"}_original')
+        dest = os.path.join(output_dir, f'{basename}{ext}')
+        shutil.copy2(src, dest)
+        if os.path.isfile(dest):
+            artifacts.append((os.path.abspath(dest), ARTIFACT_TYPE_ORIGINAL_AUDIO))
 
     # --- render: transcript artifact ------------------------------------- #
     transcript_format = J.get("transcript_format")

@@ -210,101 +210,104 @@ def call_llm(
     last_error: Exception | None = None
     num_retries = 0
 
-    for attempt in range(retries + 1):
-        try:
-            if style == "openai":
-                payload = {
-                    "model": model,
-                    "messages": [
-                        {"role": "system", "content": system},
-                        {"role": "user", "content": user},
-                    ],
-                }
-                headers = {"Content-Type": "application/json"}
-                if api_key:
-                    headers["Authorization"] = f"Bearer {api_key}"
+    try:
+        for attempt in range(retries + 1):
+            try:
+                if style == 'openai':
+                    payload = {
+                        'model': model,
+                        'messages': [
+                            {'role': 'system', 'content': system},
+                            {'role': 'user', 'content': user},
+                        ],
+                    }
+                    headers = {'Content-Type': 'application/json'}
+                    if api_key:
+                        headers['Authorization'] = f'Bearer {api_key}'
 
-                response = client.post(
-                    f"{base_url}/chat/completions",
-                    json=payload,
-                    headers=headers,
-                    timeout=timeout_seconds,
-                )
-                response.raise_for_status()
-                result = response.json()
-                return result["choices"][0]["message"]["content"]
+                    response = client.post(
+                        f'{base_url}/chat/completions',
+                        json=payload,
+                        headers=headers,
+                        timeout=timeout_seconds,
+                    )
+                    response.raise_for_status()
+                    result = response.json()
+                    return result['choices'][0]['message']['content']
 
-            elif style == "anthropic":
-                payload = {
-                    "model": model,
-                    "messages": [
-                        {"role": "user", "content": user},
-                    ],
-                    "system": system,
-                }
-                headers = {
-                    "Content-Type": "application/json",
-                    "x-api-key": api_key,
-                    "anthropic-version": "2023-06-01",
-                }
+                elif style == 'anthropic':
+                    payload = {
+                        'model': model,
+                        'messages': [
+                            {'role': 'user', 'content': user},
+                        ],
+                        'system': system,
+                    }
+                    headers = {
+                        'Content-Type': 'application/json',
+                        'x-api-key': api_key,
+                        'anthropic-version': '2023-06-01',
+                    }
 
-                response = client.post(
-                    f"{base_url}/messages",
-                    json=payload,
-                    headers=headers,
-                    timeout=timeout_seconds,
-                )
-                response.raise_for_status()
-                result = response.json()
-                return result["content"][0]["text"]
+                    response = client.post(
+                        f'{base_url}/messages',
+                        json=payload,
+                        headers=headers,
+                        timeout=timeout_seconds,
+                    )
+                    response.raise_for_status()
+                    result = response.json()
+                    return result['content'][0]['text']
 
-            elif style == "ollama":
-                payload = {
-                    "model": model,
-                    "prompt": f"System: {system}\n\nUser: {user}\n\nAssistant:",
-                }
-                headers = {"Content-Type": "application/json"}
+                elif style == 'ollama':
+                    payload = {
+                        'model': model,
+                        'prompt': f'System: {system}\n\nUser: {user}\n\nAssistant:',
+                    }
+                    headers = {'Content-Type': 'application/json'}
 
-                response = client.post(
-                    f"{base_url}/api/generate",
-                    json=payload,
-                    headers=headers,
-                    timeout=timeout_seconds,
-                )
-                response.raise_for_status()
-                result = response.json()
-                return result.get("response", "")
+                    response = client.post(
+                        f'{base_url}/api/generate',
+                        json=payload,
+                        headers=headers,
+                        timeout=timeout_seconds,
+                    )
+                    response.raise_for_status()
+                    result = response.json()
+                    return result.get('response', '')
 
-            else:
-                raise LLMUnavailable(f"Unknown LLM style: {style}")
+                else:
+                    raise LLMUnavailable(f'Unknown LLM style: {style}')
 
-        except httpx.TimeoutException as e:
-            raise LLMTimeout(f"LLM call timed out after {timeout_seconds}s: {e}") from e
-        except httpx.NetworkError as e:
-            last_error = e
-            num_retries += 1
-            if num_retries > retries:
-                raise LLMUnavailable(f"LLM endpoint unreachable: {e}") from e
-            time.sleep(0.1 * (2 ** (num_retries - 1)))  # exponential backoff
-        except httpx.HTTPStatusError as e:
-            # 5xx errors are retried; others are not
-            if e.response.is_server_error and num_retries <= retries:
+            except httpx.TimeoutException as e:
+                raise LLMTimeout(f'LLM call timed out after {timeout_seconds}s: {e}') from e
+            except httpx.NetworkError as e:
                 last_error = e
                 num_retries += 1
+                if num_retries > retries:
+                    raise LLMUnavailable(f'LLM endpoint unreachable: {e}') from e
                 time.sleep(0.1 * (2 ** (num_retries - 1)))
-            else:
+            except httpx.HTTPStatusError as e:
+                if e.response.is_server_error and num_retries <= retries:
+                    last_error = e
+                    num_retries += 1
+                    time.sleep(0.1 * (2 ** (num_retries - 1)))
+                else:
+                    last_error = e
+                    raise LLMUnavailable(f'LLM API error {e.response.status_code}: {e}') from e
+            except Exception as e:
                 last_error = e
-                raise LLMUnavailable(f"LLM API error {e.response.status_code}: {e}") from e
-        except Exception as e:
-            last_error = e
-            raise LLMUnavailable(f"LLM error: {e}") from e
+                raise LLMUnavailable(f'LLM error: {e}') from e
 
-    # Should not reach here
-    if last_error:
-        raise LLMUnavailable(f"LLM unavailable after {num_retries} retries: {last_error}") from last_error
-    raise LLMUnavailable("LLM unavailable")
-
-    client.close()
+        if last_error:
+            raise LLMUnavailable(
+                f'LLM unavailable after {num_retries} retries: {last_error}'
+            ) from last_error
+        raise LLMUnavailable('LLM unavailable')
+    finally:
+        close = getattr(client, 'close', None)
+        if callable(close):
+            close()
 
 
 def parse_llm_payload(raw: str) -> dict[str, Any] | None:

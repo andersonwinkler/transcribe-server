@@ -654,6 +654,42 @@ def _ms_to_vtt_time(ms: int) -> str:
 # ============================================================================
 
 
+def _usable_rows(value: Any) -> list[Any]:
+    """A non-empty list of timestamp-like rows, else empty."""
+    if not isinstance(value, list) or not value:
+        return []
+    return value
+
+
+def _subtitle_rows(envelope: dict[str, Any] | None) -> list[Any]:
+    """Rows for SRT/VTT: denser timestamps win over a single long segment.
+
+    Parakeet-style envelopes often have one segment spanning the whole
+    file plus ``words``/``tokens``. Prefer ``returned_timestamp_kind``
+    when that list is present; otherwise words, then tokens, then
+    segments.
+    """
+    if not isinstance(envelope, dict):
+        return []
+    words = _usable_rows(envelope.get('words'))
+    tokens = _usable_rows(envelope.get('tokens'))
+    segments = _usable_rows(envelope.get('segments'))
+    kind = str(envelope.get('returned_timestamp_kind') or '').lower()
+    if kind == 'word' and words:
+        return words
+    if kind == 'token' and (tokens or words):
+        return tokens or words
+    if kind == 'segment' and segments:
+        if len(segments) > 1 or not (words or tokens):
+            return segments
+        return words or tokens
+    if words:
+        return words
+    if tokens:
+        return tokens
+    return segments
+
+
 def render_transcripts(
     rows_or_envelope: Any,
     *,
@@ -782,24 +818,16 @@ def render_transcripts(
                 f.write(text)
             rendered.append(str(out_path))
 
-        elif fmt_lower in ("srt", "vtt"):
-            # Requires timestamped rows
+        elif fmt_lower in ('srt', 'vtt'):
             fmt_upper = fmt_lower.upper()
             if rows is None:
-                # rows is None implies envelope is not None here (see input
-                # detection above): the former `envelope is None` branch was
-                # dead code and referenced fmt_upper before assignment.
-                # Try to extract from envelope
-                if "segments" in envelope:
-                    rows = envelope["segments"]
-                elif "words" in envelope:
-                    rows = envelope["words"]
-                else:
+                rows = _subtitle_rows(envelope)
+                if not rows:
                     raise JobErrorException(
                         JobError(
                             code=JobErrorCode.VALIDATION_OPTION_UNSUPPORTED,
-                            message=f"{fmt_upper} format requires timestamped rows",
-                            detail="Envelope has no segments or words",
+                            message=f'{fmt_upper} format requires timestamped rows',
+                            detail='Envelope has no words, tokens, or segments',
                         )
                     )
 

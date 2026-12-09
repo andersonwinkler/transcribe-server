@@ -41,6 +41,7 @@ work_dir/jobs/<job_id>/
   normalized.wav    16 kHz mono PCM for ASR (not an artifact, not downloadable)
   artifacts/        <job_id>.<fmt>              transcript
                     <job_id>_ad_free.<ext>      audio when `audio` is requested
+                    <job_id>_original.<ext>     staged media when `original_audio` is requested
   meta.json         the result document (read by GET /result; not downloadable)
 ```
 
@@ -55,9 +56,13 @@ whitelist** — `meta.json`, `normalized.wav` and invented names all answer
   (with or without `remove_ads`). Extension comes from
   `job_options.audio_format` if set, otherwise `cut.format` (default
   `flac`). The render keeps the source geometry (see above).
+* Original audio is `<job_id>_original.<ext>` when `original_audio` is among
+  `outputs`: a copy of the staged media, not a re-encode. `<ext>` is the
+  source suffix.
 * Nothing is archived: when `runtime.job_ttl_seconds` elapses after a job
   finishes, its files are wiped and its record becomes a `410 job.expired`
-  tombstone. `DELETE /api/v1/jobs/{job_id}` releases a terminal job early.
+  tombstone. `DELETE /api/v1/jobs/{job_id}` cancels a queued/running job
+  or releases a terminal job early.
 
 ## Ad removal
 
@@ -79,9 +84,13 @@ windows sized by `llm.max_chunk_tokens`, merges the answers into spans
   any API response.
 * Context hints sharpen detection: `job_options.topic_hints` and the
   provenance fields (`content_type`, `brand_names`, `program_names`,
-  `channel_names`, `source`); the ingested title/description is used when no
-  hint is given, unless the filename looks generic
-  (`ingest.generic_name_patterns`).
+  `channel_names`, `source`); after YouTube ingest the worker writes
+  `youtube_meta` `{title, description}` from yt-dlp and uses that when no
+  hint is given. A generic upload filename
+  (`ingest.generic_name_patterns`) is omitted.
+* URL/YouTube ingest in the worker uses the payload `ingest_config`
+  snapshot (`ytdlp_binary`, `runtime.max_fetch_bytes`, generic-name
+  patterns), not a default `Config()`.
 
 ## Progress semantics
 

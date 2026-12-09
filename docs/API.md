@@ -29,7 +29,7 @@ disagree, the code wins.
 | `GET` | `/api/v1/jobs/{job_id}` | yes | status snapshot |
 | `GET` | `/api/v1/jobs/{job_id}/result` | yes | result document (terminal only) |
 | `GET` | `/api/v1/jobs/{job_id}/artifacts/{name}` | yes | download one manifest artifact |
-| `DELETE` | `/api/v1/jobs/{job_id}` | yes | release a terminal job early |
+| `DELETE` | `/api/v1/jobs/{job_id}` | yes | cancel queued/running, or release a terminal job |
 | `GET` | `/api/docs`, `/api/openapi.json` | no | Swagger UI, OpenAPI schema |
 | `GET` | `/` | no | bundled single-page web UI |
 
@@ -225,7 +225,7 @@ ever burned:
 | missing / bad bearer token | `401 auth.invalid_key` |
 | unknown job id | `404 job.unknown` |
 | `/result` or `/artifacts/{name}` before the job is terminal | `409 validation.input` |
-| delete of a non-terminal job | `409 validation.input` |
+| delete of an expired job | `410 job.expired` |
 | anything after TTL | `410 job.expired` |
 
 Example bodies (exact shapes):
@@ -252,7 +252,7 @@ nothing behind).
 | Field | Default | Meaning |
 |---|---|---|
 | `remove_ads` | `false` | run ad detection; when `audio` is also requested, render with ads cut out |
-| `outputs` | `["transcript"]` | subset of `transcript`, `audio`, `ad_detection` (`ad_detection` also needs `transcript`; `audio` without `remove_ads` re-encodes the full media) |
+| `outputs` | `["transcript"]` | subset of `transcript`, `audio`, `original_audio`, `ad_detection` (`ad_detection` also needs `transcript`; `audio` re-encodes, cutting ads when `remove_ads` is set; `original_audio` copies the staged media as-is) |
 | `timestamps` | `"segment"` | `none` \| `segment` \| `word` \| `token` — must be advertised by the model |
 | `language` | `null` | ISO code or `auto`; gated by the descriptor's `languages` |
 | `task` | `null` | `transcribe` \| `translate`; `translate` needs model translate support |
@@ -268,7 +268,8 @@ nothing behind).
 
 ```json
 {"job_id":"<32-hex>","state":"succeeded","stage":"render",
- "progress":{"processed_ms":3000,"total_ms":3000},"error":null,"key_label":"local"}
+ "progress":{"processed_ms":3000,"total_ms":3000},"error":null,"key_label":"local",
+ "started_at":1734048000.0,"finished_at":1734048012.5}
 ```
 
 * `state`: `queued` \| `running` \| `succeeded` \| `failed` \| `expired`
@@ -276,9 +277,11 @@ nothing behind).
   `render` (or `null`)
 * `progress`: `{processed_ms, total_ms}` — coarse: the binding has no
   incremental progress hook on the batch path, so progress reports 0 at the
-  start of transcription and completion at its end
+  start of transcription and completion at its end. A quiet `transcribe`
+  stage is expected, not a hang, until `progress_stall_seconds`.
 * `error`: one flat `{code, message, detail}` object or `null` — never nested
 * `key_label`: the `auth.keys[].label` that submitted the job
+* `started_at` / `finished_at`: unix seconds, or `null` until the job starts / ends
 
 ---
 
@@ -346,7 +349,7 @@ Succeeded document (illustrative):
 Streams one artifact. `name` is the basename from the result manifest — read
 artifact names from `/result`, never guess them. The manifest is the **only**
 download whitelist, so `meta.json`, `normalized.wav` and invented names all
-`404`. Manifest `type` is `transcript` or `ad_free_audio`; the response
+`404`. Manifest `type` is `transcript`, `ad_free_audio`, or `original_audio`; the response
 content type is chosen per container (JSON transcript, subtitle text,
 `audio/wav`, `audio/flac`, `audio/mpeg`, `audio/ogg`, …).
 
@@ -364,9 +367,10 @@ Artifact naming and the on-disk layout: [`PIPELINE.md`](PIPELINE.md).
 
 ### `DELETE /api/v1/jobs/{job_id}`
 
-Releases a **terminal** job immediately: files wiped, record dropped
-(`{"status":"released"}`); later access is `404 job.unknown`. A non-terminal
-job answers `409`. Expiry (TTL) does the same thing on a timer but leaves a
+Cancels a **queued or running** job (worker killed, files wiped, record
+dropped) or releases a **terminal** job early. Response is
+`{"status":"released"}`; later access is `404 job.unknown`. Expiry (TTL)
+does the same thing on a timer but leaves a
 tombstone that answers `410 job.expired`.
 
 ---
@@ -418,7 +422,8 @@ curl -sS -H "Authorization: Bearer $TOKEN" "$BASE/api/v1/jobs/$ID/result" -o res
    `normalized.wav` are not downloadable. Layout:
    [`PIPELINE.md`](PIPELINE.md).
 6. **TTL:** finished jobs expire after `runtime.job_ttl_seconds` (default
-   86400) → `410 job.expired`. `DELETE` releases a terminal job early.
+   86400) → `410 job.expired`. `DELETE` cancels a queued/running job or
+   releases a terminal job early.
 7. **No OpenAI-shaped API:** there is no `/v1/audio/transcriptions` route.
 8. **Secrets:** LLM detector credentials live only in `config.json`; they never
    appear in results. Rotate tokens in config and restart.

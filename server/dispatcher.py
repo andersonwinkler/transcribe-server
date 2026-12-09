@@ -34,10 +34,14 @@ the worker; the dispatcher stages nothing), ``output_dir``, ``formats``
 ``base + '.' + fmt`` lands inside the artifacts dir, ``original_path``
 (the ORIGINAL media: staged path for file jobs, the remote ref for
 url/youtube — the cut stage must never consume the normalized WAV),
+``include_original_audio`` / ``original_audio_basename`` (copy the staged
+original into artifacts when ``original_audio`` is among outputs),
 ``descriptor_path`` (model descriptor resolved under ``models_dir``),
 ``cut_params`` (snapshot of ``config.cut`` for the cut stage),
 ``llm_config`` (snapshot of ``config.llm`` + ``detect_prompts`` for the
-detect stage).
+detect stage), ``ingest_config`` (``ytdlp_binary``, ``max_fetch_bytes``,
+``generic_name_patterns`` so the worker does not ingest with ``Config()``
+defaults).
 
 Descriptor resolution mechanism (ONE documented convention): the payload
 carries ``model_id`` and ``descriptor_path`` = ``models_dir/<model_id>.json``
@@ -115,9 +119,9 @@ AUDIO_FORMAT_LITERALS = frozenset({"flac", "wav", "aac", "opus", "mp3"})
 # the artifact category name for ad-free audio ("audio" is the wire
 # value the real submit path stores). Anything else is a poisoned record.
 OUTPUTS_CATEGORIES = frozenset(
-    {"transcript", "audio", "ad_detection", "ad_free_audio"}
+    {'transcript', 'audio', 'ad_detection', 'ad_free_audio', 'original_audio'}
 )
-_AUDIO_CATEGORIES = frozenset({"audio", "ad_free_audio"})
+_AUDIO_CATEGORIES = frozenset({'audio', 'ad_free_audio'})
 
 # Defaults mirroring config.CutConfig / workerloop.CutParams — the payload
 # cut_params always carry every field so the cut stage never needs Config.
@@ -148,17 +152,20 @@ PINNED_PAYLOAD_KEYS = (
     "input_path",
     "output_dir",
     "formats",
-    "ad_free_basename",
-    "transcript_format",
-    "remove_ads",
+    'ad_free_basename',
+    'include_original_audio',
+    'original_audio_basename',
+    'transcript_format',
+    'remove_ads',
     "model_options",
     "ad_context",
     "youtube_meta",
     "artifacts_base",
     "original_path",
     "descriptor_path",
-    "cut_params",
-    "llm_config",
+    'cut_params',
+    'llm_config',
+    'ingest_config',
 )
 
 
@@ -196,6 +203,22 @@ def _as_dict(section: Any) -> dict[str, Any]:
         return dict(section)
     except (TypeError, ValueError):
         return {}
+
+
+def _ingest_snapshot(config: Any) -> dict[str, Any]:
+    """Live ingest knobs the worker needs (never a default Config())."""
+    ingest = _section(config, 'ingest')
+    runtime = _section(config, 'runtime')
+    snapshot: dict[str, Any] = {
+        'ytdlp_binary': str(_section_get(ingest, 'ytdlp_binary', 'yt-dlp')),
+        'max_fetch_bytes': int(
+            _section_get(runtime, 'max_fetch_bytes', 1073741824)
+        ),
+    }
+    patterns = _section_get(ingest, 'generic_name_patterns', None)
+    if isinstance(patterns, list) and patterns:
+        snapshot['generic_name_patterns'] = [str(p) for p in patterns]
+    return snapshot
 
 
 def _cut_default_format(config: Any) -> str:
@@ -395,9 +418,14 @@ def build_worker_payload(
             or "json"
         )
 
-    ad_free_basename = job.get("ad_free_basename")
+    ad_free_basename = job.get('ad_free_basename')
     if ad_free_basename is None:
-        ad_free_basename = f"{job_id}_ad_free"
+        ad_free_basename = f'{job_id}_ad_free'
+
+    include_original_audio = 'original_audio' in outputs
+    original_audio_basename = job.get('original_audio_basename')
+    if original_audio_basename is None:
+        original_audio_basename = f'{job_id}_original'
 
     # --- model_id + descriptor resolution ---------------------------- #
     # Documented mechanism (module docstring): descriptor_path =
@@ -477,8 +505,10 @@ def build_worker_payload(
         "input_path": input_path,
         "output_dir": str(job.get("output_dir") or artifacts),
         "formats": formats,
-        "ad_free_basename": ad_free_basename,
-        "transcript_format": transcript_format,
+        'ad_free_basename': ad_free_basename,
+        'include_original_audio': include_original_audio,
+        'original_audio_basename': original_audio_basename,
+        'transcript_format': transcript_format,
         "remove_ads": bool(job_options.get("remove_ads", False)),
         "model_options": model_options,
         "ad_context": _build_ad_context(job, job_options),
@@ -488,8 +518,9 @@ def build_worker_payload(
         "artifacts_base": os.path.join(str(artifacts), str(job_id)),
         "original_path": original_path,
         "descriptor_path": str(descriptor_path),
-        "cut_params": cut_params,
-        "llm_config": llm_config,
+        'cut_params': cut_params,
+        'llm_config': llm_config,
+        'ingest_config': _ingest_snapshot(config),
     }
 
 
@@ -584,6 +615,24 @@ class Dispatcher:
         self._payloads[job_id] = dict(job_dict)
         self._pending.append(job_id)
         return job_id
+
+    def abort(self, job_id: str) -> None:
+        """Drop a queued or in-flight job so DELETE can wipe it.
+
+        Removes it from the pending queue, marks it decided so a late
+        worker event cannot succeed it, and asks the supervisor to kill
+        the worker if this job is running. Does not mutate the job table
+        (the API releases the record after this returns).
+        """
+        self._pending = deque(jid for jid in self._pending if jid != job_id)
+        self._payloads.pop(job_id, None)
+        self._inflight.discard(job_id)
+        self._requeue_used.pop(job_id, None)
+        self._submit_failures.pop(job_id, None)
+        self._mark_decided(job_id)
+        abort_job = getattr(self.supervisor, 'abort_job', None)
+        if callable(abort_job):
+            abort_job(job_id)
 
     def step(self, poll_timeout: "float | None | object" =...) -> list[dict[str, Any]]:
         """One dispatcher iteration: watchdog tick, try assignment, drain events.
