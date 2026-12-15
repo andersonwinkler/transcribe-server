@@ -106,6 +106,7 @@ import os
 import queue
 import shutil
 import tempfile
+import threading
 import time
 import traceback
 import wave
@@ -120,6 +121,16 @@ from .supervisor import WorkerCtx
 logger = logging.getLogger(__name__)
 
 INTERNAL_CRASH = "internal.crash"
+
+#: Worker liveness pings during a job (fixes the stall-watchdog collision):
+#: the binding has no incremental progress hook, so between the start/finish
+#: progress events of `transcribe` the supervisor would see NO events for a
+#: long run and `Supervisor.tick()` would kill a healthy worker after
+#: `runtime.progress_stall_seconds`. A daemon thread emits
+#: `{"job_id", "type": "heartbeat"}` every interval; the supervisor refreshes
+#: the stall clock on heartbeats and the dispatcher ignores them (they carry
+#: no stage/status, so progress semantics are unchanged).
+HEARTBEAT_SECONDS = 60.0
 
 ProgressCb = Callable[[int, int], None]
 TranscribeFn = Callable[[dict[str, Any], dict[str, Any], ProgressCb], dict[str, Any]]
@@ -1343,24 +1354,42 @@ def _run_job(
         )
         return
 
+    # Liveness heartbeat: keeps the supervisor's stall watchdog satisfied
+    # for the whole run. Stage events stay exactly as before.
+    stop_hb = threading.Event()
+
+    def _heartbeat() -> None:
+        while not stop_hb.wait(HEARTBEAT_SECONDS):
+            try:
+                ctx.evt_queue.put({"job_id": job_id, "type": "heartbeat"})
+            except Exception:
+                return  # queue gone: the supervisor is not listening anymore
+
+    hb_thread = threading.Thread(
+        target=_heartbeat, name=f"heartbeat-{job_id[:12]}", daemon=True
+    )
+    hb_thread.start()
     try:
-        artifacts = _run_pipeline(
-            ctx,
-            J,
-            transcribe_fn=transcribe_fn,
-            detect_fn=detect_fn,
-            cut=cut,
-            cut_runner=cut_runner,
-            stage_fn=stage_fn,
-            normalize_fn=normalize_fn,
-        )
-    except BaseException as exc:  # noqa: BLE001 — must always emit a terminal
-        if isinstance(exc, (KeyboardInterrupt, SystemExit)):
-            raise
-        err = _classify_exception(exc)
-        ctx.evt_queue.put({"job_id": job_id, "status": "failed", "error": err})
-    else:
-        ctx.evt_queue.put({"job_id": job_id, "status": "succeeded", "artifacts": artifacts})
+        try:
+            artifacts = _run_pipeline(
+                ctx,
+                J,
+                transcribe_fn=transcribe_fn,
+                detect_fn=detect_fn,
+                cut=cut,
+                cut_runner=cut_runner,
+                stage_fn=stage_fn,
+                normalize_fn=normalize_fn,
+            )
+        except BaseException as exc:  # noqa: BLE001 — must always emit a terminal
+            if isinstance(exc, (KeyboardInterrupt, SystemExit)):
+                raise
+            err = _classify_exception(exc)
+            ctx.evt_queue.put({"job_id": job_id, "status": "failed", "error": err})
+        else:
+            ctx.evt_queue.put({"job_id": job_id, "status": "succeeded", "artifacts": artifacts})
+    finally:
+        stop_hb.set()
 
 
 # --------------------------------------------------------------------------- #

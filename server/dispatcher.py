@@ -16,6 +16,13 @@ Bridges the job store (jobs.JobTable) and the worker pool
 - ``worker_lost`` handling: ``internal.worker_lost`` failures are retryable
   — the job is requeued up to ``max_requeue`` times (default 1), then fails
   permanently.
+- Busy vs broken pool: when the supervisor advertises ``has_capacity()``
+  and reports none (every slot RUNNING), the pending job simply WAITS — a
+  busy pool is normal queueing, not a submit failure, and never counts
+  toward ``max_submit_attempts``. That budget (and its
+  ``internal.submit_exhausted`` verdict) applies only when capacity exists
+  but ``submit()`` still refuses, or the supervisor cannot answer the
+  capacity question at all.
 - ``reconcile_on_start()``: any jobs left ``running`` in the in-memory store
   are marked failed with ``internal.worker_lost``; queued ones are re-enqueued.
   JobTable does not persist across process restart, so a real boot starts
@@ -570,8 +577,10 @@ class Dispatcher:
         self.supervisor = supervisor
         self.job_table = job_table
         self.config = config  # forwarded to build_worker_payload (cut format)
-        runtime = getattr(config, "runtime", None) if config is not None else None
-        self.max_requeue = getattr(runtime, "max_requeue", max_requeue)
+        # NOTE: max_requeue is the kwarg only — runtime config has no
+        # max_requeue key (RuntimeConfig is extra="forbid"), so the old
+        # getattr(config.runtime, "max_requeue") lookup could never hit.
+        self.max_requeue = max_requeue
         self.poll_timeout = poll_timeout
         self.backoff_base = backoff_base
         self.backoff_cap = backoff_cap
@@ -655,7 +664,28 @@ class Dispatcher:
                 tick()
             except Exception:  # pragma: no cover - watchdog bugs must not kill loop
                 logger.exception("supervisor.tick() failed")
-        self._try_assign()
+        # Busy-vs-broken: a fully-busy pool is ordinary queueing. Wait for
+        # capacity WITHOUT counting a submit failure (a busy slot used to
+        # exhaust max_submit_attempts in ~1s, failing every second
+        # concurrent submit). Supervisors without has_capacity (test fakes)
+        # keep the legacy counting behavior. NOTE: busy skips only the
+        # ASSIGNMENT below — events must still be drained every step or a
+        # running job's terminal event would never release its slot.
+        busy = False
+        has_capacity = getattr(self.supervisor, "has_capacity", None)
+        if callable(has_capacity):
+            try:
+                busy = not has_capacity()
+            except Exception:  # pragma: no cover - broken probe: stay optimistic
+                logger.exception("supervisor.has_capacity() failed")
+                busy = False
+        if not busy:
+            self._try_assign()
+        elif logger.isEnabledFor(logging.DEBUG):
+            logger.debug(
+                "pool busy: %d pending job(s) waiting for a free slot",
+                len(self._pending),
+            )
         try:
             events = self.supervisor.poll(timeout=timeout)
         except Exception:  # pragma: no cover - supervisor bugs must not kill loop
@@ -667,14 +697,26 @@ class Dispatcher:
     def run(self) -> None:
         """Blocking dispatcher loop (background thread style) until stop()."""
         while not self._stop.is_set():
-            self.step()
+            # Guard the loop body: an unexpected event/record shape must
+            # never take the dispatcher down silently (a dead loop means
+            # every later job sits 'queued' forever).
+            try:
+                self.step()
+            except Exception:
+                logger.exception("dispatcher.step() raised outside poll/tick; continuing")
+                self._sleep(0.5)
 
     async def run_async(self, interval: float = 0.05) -> None:
         """Asyncio loop with non-blocking polls (matches jobs.py sweeper)."""
         import asyncio
 
         while not self._stop.is_set():
-            self.step(poll_timeout=None)
+            # A crash escaping step() would kill this task and leave every
+            # queued job stranded with no log — never fatal by design.
+            try:
+                self.step(poll_timeout=None)
+            except Exception:
+                logger.exception("dispatcher.step() raised outside poll/tick; continuing")
             await asyncio.sleep(interval)
 
     def stop(self) -> None:
@@ -878,13 +920,17 @@ class Dispatcher:
             stage = job.stage  # unknown stage name: keep current
         if stage is None:
             return  # cannot record progress without a stage; ignore
+        # Defensive coercion: a malformed progress event must not raise out
+        # of the dispatcher (a ValueError here used to be able to kill the
+        # asyncio dispatch task via step()).
         try:
-            self.job_table.update_progress(
-                job_id,
-                stage,
-                int(event.get("processed_ms") or 0),
-                int(event.get("total_ms") or 0),
-            )
+            processed_ms = int(event.get("processed_ms") or 0)
+            total_ms = int(event.get("total_ms") or 0)
+        except (TypeError, ValueError):
+            logger.debug("ignoring malformed progress event for %s: %r", job_id, event)
+            return
+        try:
+            self.job_table.update_progress(job_id, stage, processed_ms, total_ms)
         except (KeyError, IllegalTransitionError):  # pragma: no cover
             logger.debug("progress ignored for %s", job_id, exc_info=True)
 
@@ -913,6 +959,9 @@ class Dispatcher:
 
         self._mark_decided(job_id)
         self._inflight.discard(job_id)
+        # The run reached a FINAL decision: release the retained record copy
+        # (kept across requeues, dropped once and for only here and abort()).
+        self._payloads.pop(job_id, None)
         if event["status"] == "succeeded":
             # A successful run resets the requeue debt: the budget is
             # for surviving transient worker deaths, not a lifetime cap.
@@ -944,6 +993,9 @@ class Dispatcher:
 
     def _fail_permanently(self, job_id: str, error: dict[str, Any]) -> None:
         self._mark_decided(job_id)
+        # No requeue can follow a permanent failure: drop the bookkeeping.
+        self._requeue_used.pop(job_id, None)
+        self._payloads.pop(job_id, None)
         err = error if isinstance(error, dict) and error.get("code") else {
             "code": WORKER_LOST_CODE,
             "message": "Job failed",

@@ -104,8 +104,12 @@ three only when ad removal runs).
 
 * Workers are disposable processes (`spawn`ed, not forked). `runtime.pool_size`
   slots; a slot is reused for the next job as soon as it reports a terminal
-  event. Each worker holds its **own** copy of the model, so sizing the pool
-  past one costs one model's memory per slot.
+  event. While every slot is busy, later submissions simply wait in
+  `queued` — a busy pool never fails a job (`internal.submit_exhausted`
+  is reserved for pools that cannot accept at all: all slots dead past the
+  respawn limit, or an unexpected submit refusal). Each worker holds its
+  **own** copy of the model, so sizing the pool past one costs one model's
+  memory per slot.
 * An idle worker exits after `runtime.worker_idle_exit_seconds` and frees
   the model's memory; the pool respawns it on demand. When
   `runtime.model_keep_alive_seconds` is set (> 0), a model idle inside a live
@@ -113,6 +117,11 @@ three only when ad removal runs).
   memory, and the next job pays a cold start.
 * A running job with no progress event for `runtime.progress_stall_seconds`
   has its worker killed and the job failed with `internal.worker_lost`.
+  Liveness is not the same as transcription progress: while a job runs, the
+  worker also emits a `heartbeat` event every 60 s, which resets the stall
+  clock without moving reported progress. The watchdog therefore kills
+  wedged workers (no events at all), never a healthy long transcription —
+  the binding offers no incremental progress events on the batch path.
 * Consecutive respawns of a slot are counted and, past the limit, the slot is
   left dead so a deterministically crashing model cannot spin the machine;
   submits then surface the exhaustion (`internal.submit_exhausted` on the

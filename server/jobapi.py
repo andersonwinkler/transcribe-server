@@ -12,6 +12,7 @@ All validation runs at submit time () before queueing.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import re
@@ -127,6 +128,21 @@ class JobCreateResponse(BaseModel):
 # ============================================================================
 # Validation helpers
 # ============================================================================
+
+def _safe_part_name(name: str | None) -> str:
+    """Sanitize a client-supplied file name to a safe single path part.
+
+    Strips path components and rejects the pure dot components: pathlib
+    says Path("..").name == ".." (a directory component), and Path(".")
+    and empty names address nothing — all of those would aim the spool at
+    the input DIRECTORY itself. Returns "" when nothing safe remains;
+    callers must reject.
+    """
+    stripped = (name or "").replace("\\", "/").rsplit("/", 1)[-1].strip()
+    if stripped in (".", ".."):
+        return ""
+    return stripped
+
 
 OUTPUTS_ALLOWED = {"transcript", "audio", "ad_detection", "original_audio"}
 
@@ -389,6 +405,20 @@ def validate_outputs(outputs: list[str]) -> tuple[bool, str]:
     return True, ""
 
 
+def validate_ad_detection_output(outputs: list[str], remove_ads: bool) -> tuple[bool, str]:
+    """``ad_detection`` as an output requires ``remove_ads=true``.
+
+    Detection only ever runs under ``remove_ads``; accepting the output
+    without it promised an artifact the pipeline could never produce (the
+    job silently delivered fewer artifacts than requested).
+    """
+    if "ad_detection" in outputs and not remove_ads:
+        return False, (
+            "validation.input: output 'ad_detection' requires remove_ads=true"
+        )
+    return True, ""
+
+
 def validate_remove_ads(
     descriptor: ModelDescriptor, config: Config, remove_ads: bool
 ) -> tuple[bool, str]:
@@ -510,6 +540,19 @@ def _get_job_dirs(request: Request) -> JobDirs:
 def _get_job_table(request: Request) -> JobTable:
     """Return the app-wide JobTable (wired by create_app onto app.state)."""
     return request.app.state.job_table
+
+
+def _deferred_rewipe(job_dirs: JobDirs, job_id: str) -> None:
+    """Best-effort second wipe for a cancelled job (orphan-dir backstop).
+
+    Runs via call_later AFTER the DELETE response. wipe() is idempotent and
+    validates the job id, so this can never touch anything but this job's
+    directory; any failure (already gone, permissions) is logged and dropped.
+    """
+    try:
+        job_dirs.wipe(job_id)
+    except Exception:  # pragma: no cover - backstop must never raise in the loop
+        logger.debug("deferred re-wipe failed for job %s", job_id, exc_info=True)
 
 
 def _enqueue_if_dispatching(request: Request, job: Any) -> None:
@@ -804,10 +847,29 @@ async def _handle_multipart_create(
     if file.size is not None and file.size > config.runtime.max_upload_bytes:
         raise _too_large()
 
+    # Sanitize the client filename ONCE and use the same value everywhere:
+    # path parts are stripped and a pure-dot/empty residue ("", ".", "..")
+    # is REJECTED AT SUBMIT, before the job directory is even created.
+    # Previously the spec recorded "unknown" while the bytes were spooled
+    # as "upload" (an empty name guaranteed a doomed job), and "."/".."
+    # aimed the spool at the input DIRECTORY (a 500).
+    safe_filename = _safe_part_name(file.filename)
+    if not safe_filename:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={
+                "error": {
+                    "code": "validation.input",
+                    "message": "the 'file' part must carry a non-empty filename",
+                    "detail": None,
+                }
+            },
+        )
+
     # Prepare normalized job specification (real size recorded after spool)
     input_spec = {
         "kind": "upload",
-        "filename": file.filename or "unknown",
+        "filename": safe_filename,
         "content_type": file.content_type,
         "size": file.size,
     }
@@ -840,6 +902,21 @@ async def _handle_multipart_create(
                 "error": {
                     "code": "validation.input",
                     "message": "Invalid outputs",
+                    "detail": None,
+                }
+            },
+        )
+
+    ad_out_ok, ad_out_err = validate_ad_detection_output(
+        outputs, bool(form_data.remove_ads)
+    )
+    if not ad_out_ok:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={
+                "error": {
+                    "code": "validation.input",
+                    "message": ad_out_err,
                     "detail": None,
                 }
             },
@@ -951,7 +1028,7 @@ async def _handle_multipart_create(
         # job record, and answer 413 — never a whole-body buffer.
         job_dirs.ensure(job_id)
         input_path = job_dirs.input_dir(job_id)
-        filename = Path(file.filename or "upload").name
+        filename = safe_filename
         staged = input_path / filename
         total = 0
         try:
@@ -1237,6 +1314,21 @@ async def _handle_json_create(
                 "error": {
                     "code": "validation.input",
                     "message": "Invalid outputs",
+                    "detail": None,
+                }
+            },
+        )
+
+    ad_out_ok, ad_out_err = validate_ad_detection_output(
+        options.outputs, options.remove_ads
+    )
+    if not ad_out_ok:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={
+                "error": {
+                    "code": "validation.input",
+                    "message": ad_out_err,
                     "detail": None,
                 }
             },
@@ -1802,8 +1894,11 @@ async def delete_job(
 
     dispatcher = getattr(request.app.state, 'dispatcher', None)
     abort = getattr(dispatcher, 'abort', None) if dispatcher is not None else None
-    if callable(abort) and status_dict['state'] in ('queued', 'running'):
+    was_active = status_dict['state'] in ('queued', 'running')
+    if callable(abort) and was_active:
         abort(job_id)
+
+    job_dirs = _get_job_dirs(request)
 
     try:
         job_table.release(job_id)
@@ -1818,5 +1913,17 @@ async def delete_job(
                 }
             },
         )
+
+    # Cancelled mid-run: the worker was killed and joined, but a killed
+    # worker's late mkdir/write (or a surviving ffmpeg child) can still
+    # re-create the wiped tree, and with the record gone NOTHING would ever
+    # sweep it again. Re-wipe shortly after, off the request path.
+    if was_active:
+        try:
+            asyncio.get_running_loop().call_later(
+                5.0, _deferred_rewipe, job_dirs, job_id
+            )
+        except RuntimeError:  # pragma: no cover - no loop (sync test client)
+            _deferred_rewipe(job_dirs, job_id)
 
     return {"status": "released"}

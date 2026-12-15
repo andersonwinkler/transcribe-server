@@ -110,60 +110,94 @@ def _streaming_get_with_cap(
     url: str,
     max_bytes: int,
     runner: Any = None,
-) -> bytes:
-    """Fetch URL via HTTP GET with streaming size cap.
+    dest_path: str | Path | None = None,
+) -> int:
+    """Fetch URL via HTTP GET with streaming size cap, streamed to DISK.
+
+    Chunks are written through to ``dest_path`` as they arrive — a download
+    is never buffered whole in memory (the old implementation accumulated
+    every chunk and returned it, so a job could hold up to
+    ``runtime.max_fetch_bytes`` — 1 GiB by default — in RAM on top of the
+    on-disk copy).
 
     Args:
         url: The URL to fetch.
         max_bytes: Maximum bytes to fetch before aborting.
-        runner: Optional httpx client runner for testing (default: real httpx).
+        runner: Optional httpx-like client with a ``stream`` method (testing).
+        dest_path: Local path to stream the body into.
 
     Returns:
-        Downloaded bytes.
+        Number of bytes written.
 
     Raises:
-        IngestError: If download fails or size cap exceeded.
+        IngestError: If download fails.
+        TooLargeError: If the size cap is exceeded (partial file removed).
     """
+    if dest_path is None:  # defensive: callers are expected to pass a path
+        import tempfile
+
+        with tempfile.NamedTemporaryFile(delete=False) as probe:
+            dest_path = probe.name
+        try:
+            return _streaming_get_with_cap(url, max_bytes, runner, dest_path)
+        finally:
+            try:
+                os.unlink(dest_path)
+            except OSError:
+                pass
+
+    dest_path = Path(dest_path)
+    client = runner if runner is not None and hasattr(runner, "stream") else httpx
+    total_bytes = 0
+    written = False
     try:
-        if runner is not None and hasattr(runner, "stream"):
-            # Use mock runner (for testing)
-            with runner.stream("GET", url, timeout=60.0) as response:
-                response.raise_for_status()
-                chunks: list[bytes] = []
-                total_bytes = 0
-
+        with client.stream("GET", url, timeout=60.0) as response:
+            response.raise_for_status()
+            with open(dest_path, "wb") as fh:
+                written = True
                 for chunk in response.iter_bytes(chunk_size=8192):
                     total_bytes += len(chunk)
                     if total_bytes > max_bytes:
                         raise TooLargeError(
                             f"Download exceeded size limit: {total_bytes} > {max_bytes}"
                         )
-                    chunks.append(chunk)
-
-                return b"".join(chunks)
-        else:
-            # Real httpx stream
-            with httpx.stream("GET", url, timeout=60.0) as response:
-                response.raise_for_status()
-                chunks: list[bytes] = []
-                total_bytes = 0
-
-                for chunk in response.iter_bytes(chunk_size=8192):
-                    total_bytes += len(chunk)
-                    if total_bytes > max_bytes:
-                        raise TooLargeError(
-                            f"Download exceeded size limit: {total_bytes} > {max_bytes}"
-                        )
-                    chunks.append(chunk)
-
-                return b"".join(chunks)
-
+                    fh.write(chunk)
+        return total_bytes
     except TooLargeError:
+        if written:
+            try:
+                dest_path.unlink(missing_ok=True)
+            except OSError:
+                pass
         raise
     except httpx.RequestError as e:
+        if written:
+            try:
+                dest_path.unlink(missing_ok=True)
+            except OSError:
+                pass
         raise IngestError(f"Download failed: {e}") from e
     except httpx.HTTPStatusError as e:
+        if written:
+            try:
+                dest_path.unlink(missing_ok=True)
+            except OSError:
+                pass
         raise IngestError(f"Download failed with status {e.response.status_code}") from e
+
+
+def _safe_part_name(name: str | None) -> str:
+    """Sanitize a supplied file name to a safe single path part.
+
+    Path components are stripped and the pure dot components ("", ".",
+    "..") are dropped — Path("..").name is ".." (pathlib treats it as a
+    DIRECTORY component), and joining it would address the parent
+    directory, not a file. Returns "" when nothing safe remains.
+    """
+    stripped = (name or "").replace("\\", "/").rsplit("/", 1)[-1].strip()
+    if stripped in (".", ".."):
+        return ""
+    return stripped
 
 
 def _ytdlp_youtube_args(ytdlp_binary: str) -> list[str]:
@@ -295,8 +329,10 @@ def _ingest_upload(
     filename = input_spec.get("filename", "")
     size = input_spec.get("size", 0)
 
-    # Sanitize filename to prevent path traversal attacks
-    filename = Path(filename).name
+    # Sanitize filename to prevent path traversal attacks. An empty residue
+    # (".", "..", or "") cannot address a file — fall back to the name the
+    # upload path spools under.
+    filename = _safe_part_name(filename) or "upload"
 
     input_dir = job_dirs.input_dir(job_id)
     file_path = input_dir / filename
@@ -367,17 +403,23 @@ def _ingest_url(
             )
         )
 
-    # Extract filename from URL (last path segment)
+    # Sanitize the URL basename (see _safe_part_name): a path like "/.."
+    # would otherwise download straight into the job's PARENT directory.
     from urllib.parse import urlparse
     parsed = urlparse(url)
-    filename = os.path.basename(parsed.path) or "downloaded"
+    filename = _safe_part_name(os.path.basename(parsed.path)) or "downloaded"
 
-    # Streaming download with size cap
+    # Streaming download with size cap (written straight to disk)
+    input_dir = job_dirs.input_dir(job_id)
+    input_dir.mkdir(parents=True, exist_ok=True)
+    file_path = input_dir / filename
+
     try:
-        data = _streaming_get_with_cap(
+        downloaded_bytes = _streaming_get_with_cap(
             url,
             config.runtime.max_fetch_bytes,
             runner=runner,
+            dest_path=file_path,
         )
     except TooLargeError as e:
         raise JobErrorException(
@@ -396,17 +438,9 @@ def _ingest_url(
             )
         ) from e
 
-    # Write to input directory
-    input_dir = job_dirs.input_dir(job_id)
-    input_dir.mkdir(parents=True, exist_ok=True)
-    file_path = input_dir / filename
-
-    with open(file_path, "wb") as f:
-        f.write(data)
-
     # Build provenance
     provenance = _echo_provenance(input_spec)
-    provenance["downloaded_bytes"] = len(data)
+    provenance["downloaded_bytes"] = downloaded_bytes
 
     # Build context (filename kept only if non-generic)
     context = _build_context(config, input_spec, filename=filename)
@@ -615,8 +649,11 @@ def normalize(
     job_dir = job_dirs.job_root(job_id)
     input_dir = job_dirs.input_dir(job_id)
 
-    # Find the ingested file (should be one file in input_dir)
-    input_files = sorted(input_dir.iterdir())
+    # Find the ingested file (should be one file in input_dir). Only actual
+    # files qualify: a stray directory sorting first (leftover scratch,
+    # aborted staging) must not be handed to ffmpeg, which would surface as
+    # the misleading "FFmpeg failed" for what is really a missing input.
+    input_files = [p for p in sorted(input_dir.iterdir()) if p.is_file()]
     if not input_files:
         raise JobErrorException(
             JobError(

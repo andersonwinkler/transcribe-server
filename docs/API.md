@@ -252,7 +252,7 @@ nothing behind).
 | Field | Default | Meaning |
 |---|---|---|
 | `remove_ads` | `false` | run ad detection; when `audio` is also requested, render with ads cut out |
-| `outputs` | `["transcript"]` | subset of `transcript`, `audio`, `original_audio`, `ad_detection` (`ad_detection` also needs `transcript`; `audio` re-encodes, cutting ads when `remove_ads` is set; `original_audio` copies the staged media as-is) |
+| `outputs` | `["transcript"]` | subset of `transcript`, `audio`, `original_audio`, `ad_detection` (`ad_detection` also needs `transcript` **and** `remove_ads=true` — requesting it without ad removal is a `400`; `audio` re-encodes, cutting ads when `remove_ads` is set; `original_audio` copies the staged media as-is) |
 | `timestamps` | `"segment"` | `none` \| `segment` \| `word` \| `token` — must be advertised by the model |
 | `language` | `null` | ISO code or `auto`; gated by the descriptor's `languages` |
 | `task` | `null` | `transcribe` \| `translate`; `translate` needs model translate support |

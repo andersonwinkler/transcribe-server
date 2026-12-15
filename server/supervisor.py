@@ -201,6 +201,27 @@ class Supervisor:
         slot.spawned_at = time.time()
         logger.info("Spawned worker slot=%d pid=%d", slot_idx, p.pid)
 
+    def has_capacity(self) -> bool:
+        """True when ``submit()`` would be expected to be accepted right now.
+
+        Lets the DISPATCHER distinguish "the pool is busy" (a job must
+        simply wait in the pending queue — not a failure) from "the pool is
+        broken" (no live slot and every dead slot has exhausted its respawn
+        budget — a genuine submit failure). Semantics mirror ``submit``'s
+        own slot-selection ladder: a non-running slot with a live process
+        is accepted; a dead slot is accepted while a respawn could still
+        succeed (``_respawn_slot`` increments THEN rejects past the limit,
+        so ``respawn_count < limit`` means a respawn is still allowed).
+        """
+        for slot in self._slots:
+            if slot.state == WorkerState.RUNNING and slot.job is not None:
+                continue
+            if slot.proc is not None and slot.proc.is_alive():
+                return True
+            if slot.respawn_count < self._respawn_limit:
+                return True
+        return False
+
     def abort_job(self, job_id: str) -> bool:
         """Kill the worker running ``job_id`` without synthesizing worker_lost.
 
@@ -513,6 +534,14 @@ class Supervisor:
         # Process events for bookkeeping
         for evt in events:
             job_id = evt.get("job_id")
+            # Heartbeat events (workerloop liveness pings) carry no stage or
+            # status: they exist ONLY to reset the stall watchdog so a long
+            # transcription (which emits no stage events) is not killed as
+            # stalled. They must not touch _last_progress or the dispatcher.
+            if job_id and evt.get("type") == "heartbeat":
+                if job_id in self._jobs:
+                    self._jobs[job_id].last_event_at = time.time()
+                continue
             if job_id and evt.get("stage"):
                 self._last_progress[job_id] = evt.copy()
                 if job_id in self._jobs:
@@ -542,6 +571,10 @@ class Supervisor:
         double-free a live slot.
         """
         info = self._jobs.pop(job_id, None)
+        # Terminal jobs are fully done with supervisor-side bookkeeping:
+        # drop the progress snapshot too, or _last_progress grows unboundedly
+        # for the lifetime of the process (it was only ever popped on abort).
+        self._last_progress.pop(job_id, None)
         if info is None or not (0 <= info.slot < len(self._slots)):
             return
         slot = self._slots[info.slot]
