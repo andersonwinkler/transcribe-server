@@ -22,6 +22,8 @@ from __future__ import annotations
 
 import argparse
 import logging
+import os
+import sys
 
 from fastapi import FastAPI
 
@@ -55,8 +57,9 @@ def parse_args(args: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--config",
         type=str,
-        required=True,
-        help="Path to config.json file",
+        default=None,
+        help="Path to config.json file "
+             "(falls back to the TRANSCRIBE_SERVER_CONFIG environment variable)",
     )
     parser.add_argument(
         "--host",
@@ -169,8 +172,20 @@ def main(args: list[str] | None = None) -> None:
     """
     parsed = parse_args(args)
 
+    # Resolve the config path: explicit --config wins, else the env var the
+    # launcher (bin/run-server.sh) exports, else a clear usage error. --config
+    # was previously mandatory, which made the documented TRANSCRIBE_SERVER_CONFIG
+    # env var silently dead.
+    config_path = parsed.config or os.environ.get("TRANSCRIBE_SERVER_CONFIG")
+    if not config_path:
+        sys.stderr.write(
+            "error: the --config argument or the TRANSCRIBE_SERVER_CONFIG "
+            "environment variable is required\n"
+        )
+        sys.exit(2)
+
     # Load config
-    config: Config = load_config(parsed.config)
+    config: Config = load_config(config_path)
 
     # Override host/port if provided
     if parsed.host is not None:

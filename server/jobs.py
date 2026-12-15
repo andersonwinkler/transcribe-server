@@ -13,12 +13,15 @@ The JobTable is not thread-safe and must be owned by a single asyncio loop.
 from __future__ import annotations
 
 import asyncio
+import logging
 import time
 import uuid
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
 from typing import Any, Callable, Literal, Optional
+
+logger = logging.getLogger(__name__)
 
 from pydantic import BaseModel, Field
 
@@ -104,6 +107,10 @@ class Job(BaseModel):
     model_id: str = ""
     model_options: dict = Field(default_factory=dict)
     job_options: dict = Field(default_factory=dict)
+    # Set only on an EXPIRED tombstone: wall time the job finished+TTL, so the
+    # sweeper can reap the tombstone after a grace window and keep _jobs from
+    # growing without bound (tombstones are otherwise kept only for 410 replies).
+    expired_at: Optional[float] = None
 
 
 @dataclass
@@ -130,6 +137,13 @@ class JobTable:
     work_dirs: JobDirs
     clock: object = field(default_factory=time.time)  # Callable[[], float]
     ttl_seconds: int = 86400
+    # Grace window AFTER a finished job has already expired: an EXPIRED
+    # tombstone is kept for this long so the API can still answer 410
+    # job.expired, then it is dropped from _jobs entirely (get() -> None, API
+    # 404). Without this the tombstone set grows without bound over the life
+    # of a long-running server. 0 disables tombstones altogether (immediate
+    # removal: expired jobs answer 404 right away).
+    tombstone_ttl_seconds: int = 86400
     on_job_cleanup: Callable[[str], None] | None = None
     sweep_interval_seconds: float = 30.0
 
@@ -393,11 +407,26 @@ class JobTable:
                 state=JobState.EXPIRED,
                 created_at=job.created_at,
                 finished_at=job.finished_at,
+                expired_at=now,
             )
-            # Add expired_at to the job dict
-            object.__setattr__(tombstone, "__dict__", {**tombstone.__dict__, "expired_at": now})
             self._jobs[job_id] = tombstone
             swept.append(job_id)
+
+        # Reap tombstones that have outlived their grace window LAST so a
+        # tombstone created in THIS pass is eligible for immediate removal
+        # when tombstone_ttl_seconds == 0 (expired jobs then answer 404 right
+        # away, not after a further sweep). Reaping only trims memory — the
+        # directories were already purged above — so an expired job answers
+        # 404 (get() -> None) instead of 410 once its tombstone is gone.
+        for job_id, job in list(self._jobs.items()):
+            if job.state == JobState.EXPIRED and job.expired_at is not None:
+                if now >= job.expired_at + self.tombstone_ttl_seconds:
+                    del self._jobs[job_id]
+                    if self.on_job_cleanup is not None:
+                        try:
+                            self.on_job_cleanup(job_id)
+                        except Exception:  # pragma: no cover - defensive
+                            logger.debug("cleanup callback failed for expired tombstone %s", job_id, exc_info=True)
 
         return swept
 

@@ -662,12 +662,14 @@ def _usable_rows(value: Any) -> list[Any]:
 
 
 def _subtitle_rows(envelope: dict[str, Any] | None) -> list[Any]:
-    """Rows for SRT/VTT: denser timestamps win over a single long segment.
+    """Rows for SRT/VTT: the transcript's declared timestamp kind wins.
 
-    Parakeet-style envelopes often have one segment spanning the whole
-    file plus ``words``/``tokens``. Prefer ``returned_timestamp_kind``
-    when that list is present; otherwise words, then tokens, then
-    segments.
+    ``returned_timestamp_kind`` is what the binding/model actually produced
+    (``none``|``segment``|``word``|``token``). Honor it exactly so an
+    SRT/VTT rendered for ``timestamps=segment`` never silently carries
+    word/token boundaries — the requested granularity is the contract. A
+    requested kind with no usable rows falls back to the next finer kind so
+    the render never fails on a missing list.
     """
     if not isinstance(envelope, dict):
         return []
@@ -675,14 +677,13 @@ def _subtitle_rows(envelope: dict[str, Any] | None) -> list[Any]:
     tokens = _usable_rows(envelope.get('tokens'))
     segments = _usable_rows(envelope.get('segments'))
     kind = str(envelope.get('returned_timestamp_kind') or '').lower()
-    if kind == 'word' and words:
-        return words
-    if kind == 'token' and (tokens or words):
-        return tokens or words
-    if kind == 'segment' and segments:
-        if len(segments) > 1 or not (words or tokens):
-            return segments
-        return words or tokens
+    if kind == 'word':
+        return words or tokens or segments
+    if kind == 'token':
+        return tokens or words or segments
+    if kind == 'segment':
+        return segments or words or tokens
+    # Unknown/empty kind: prefer the densest available so output is useful.
     if words:
         return words
     if tokens:
