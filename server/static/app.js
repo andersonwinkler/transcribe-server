@@ -24,6 +24,12 @@ const els = {
     modelSelect: document.getElementById('model-select'),
     modelOptions: document.getElementById('model-options'),
     modelOptionsContainer: document.getElementById('model-options-container'),
+    timestampsGroup: document.getElementById('timestamps-group'),
+    timestampsSelect: document.getElementById('timestamps'),
+    languageGroup: document.getElementById('language-group'),
+    languageSelect: document.getElementById('language'),
+    taskTranslate: document.getElementById('task-translate'),
+    taskTranslateGroup: document.getElementById('task-translate-group'),
     removeAds: document.getElementById('remove-ads'),
     outputTranscript: document.getElementById('output-transcript'),
     transcriptFormat: document.getElementById('transcript-format'),
@@ -380,6 +386,16 @@ function setupEventListeners() {
     // Model selection change
     els.modelSelect.addEventListener('change', handleModelChange);
 
+    // Model-gated job options: remember explicit user choices, and re-derive
+    // the timestamps default when the subtitle format changes (srt/vtt need
+    // timestamps != none).
+    els.timestampsSelect.addEventListener('change', () => {
+        userTouched.timestamps = true;
+    });
+    els.transcriptFormat.addEventListener('change', () => {
+        if (selectedModel()) updateTimestampsField(selectedModel());
+    });
+
     // Output transcript toggle controls transcript format visibility
     els.outputTranscript.addEventListener('change', () => {
         toggleTranscriptFormat(els.outputTranscript.checked);
@@ -479,7 +495,105 @@ async function handleModelChange() {
         els.modelOptionsContainer.innerHTML = '';
     }
 
+    updateJobOptionConstraints(model);
+
     updateSubmitState();
+}
+
+// ============================================================================
+// Model-gated job options ("◈ per-model" fields)
+//
+// These are ordinary top-level job_options keys (timestamps, language, task,
+// transcript_format) whose admissible VALUES are gated by the selected
+// model's descriptor. The server stays the authority (it 400s anything
+// illegal); this keeps the form honest before submit. Never silently
+// overwrite a choice the user made for another model: reset only when the
+// value is illegal here, and say so.
+// ============================================================================
+
+const FORMAT_LABELS = { json: 'JSON', srt: 'SRT', vtt: 'WebVTT', txt: 'Plain text' };
+const userTouched = { timestamps: false };
+
+function fillSelect(select, values, labels) {
+    select.innerHTML = '';
+    values.forEach(value => {
+        const option = document.createElement('option');
+        option.value = value;
+        option.textContent = (labels && labels[value]) || value;
+        select.appendChild(option);
+    });
+}
+
+function markAdjusted(group, note) {
+    let el = group.querySelector('.adjusted-note');
+    if (!el) {
+        el = document.createElement('div');
+        el.className = 'adjusted-note';
+        group.appendChild(el);
+    }
+    el.textContent = note;
+    setTimeout(() => { el.textContent = ''; }, 5000);
+}
+
+function updateTimestampsField(model) {
+    const sel = els.timestampsSelect;
+    const kinds = (model.capabilities && model.capabilities.timestamp_kinds) || ['none'];
+    const had = sel.value;
+    fillSelect(sel, kinds);
+    const keep = userTouched.timestamps && kinds.includes(had)
+        ? had
+        : timestampsFor(model, els.transcriptFormat.value);
+    sel.value = kinds.includes(keep) ? keep : kinds[0];
+    if (had && had !== sel.value) {
+        markAdjusted(els.timestampsGroup, `adjusted: this model supports ${kinds.join(', ')}`);
+    }
+}
+
+function updateLanguageField(model) {
+    const sel = els.languageSelect;
+    const langs = model.languages || {};
+    const values = langs.auto_detect
+        ? ['auto', ...(langs.list || [])]
+        : [...(langs.list || [])];
+    const had = sel.value;
+    fillSelect(sel, values);
+    const keep = values.includes(had) ? had
+        : (values.includes('auto') ? 'auto'
+          : (values.includes('en') ? 'en' : values[0]));
+    if (keep !== undefined) sel.value = keep;
+    sel.disabled = values.length <= 1;
+    if (had && had !== sel.value) {
+        const n = (langs.list || []).length;
+        markAdjusted(els.languageGroup,
+            `adjusted: this model speaks ${n > 8 ? `${n} languages` : (langs.list || []).join(', ') || 'no selectable languages'}`);
+    }
+}
+
+function updateTranslateField(model) {
+    const can = Boolean(model.capabilities && model.capabilities.translate);
+    els.taskTranslate.disabled = !can;
+    if (!can && els.taskTranslate.checked) {
+        els.taskTranslate.checked = false;
+        markAdjusted(els.taskTranslateGroup, 'disabled: this model cannot translate');
+    } else if (!can) {
+        els.taskTranslateGroup.title = 'this model cannot translate';
+    }
+}
+
+function updateTranscriptFormatField(model) {
+    const formats = model.transcript_formats || ['json'];
+    const had = els.transcriptFormat.value;
+    fillSelect(els.transcriptFormat, formats, FORMAT_LABELS);
+    if (had && !formats.includes(had)) {
+        markAdjusted(els.transcriptFormatGroup, `adjusted: this model emits ${formats.join(', ')}`);
+    }
+}
+
+function updateJobOptionConstraints(model) {
+    updateTimestampsField(model);
+    updateLanguageField(model);
+    updateTranslateField(model);
+    updateTranscriptFormatField(model);
 }
 
 function generateModelOptions(modelOptions) {
@@ -573,7 +687,9 @@ async function handleSubmit() {
 
     const transcriptFormat = els.transcriptFormat.value;
     const audioFormat = els.adFreeFormat.value;
-    const timestamps = timestampsFor(selectedModel(), transcriptFormat);
+    // Model-gated job options now come from the (descriptor-constrained) form
+    // controls; timestampsFor remains the fallback for untouched defaults.
+    const timestamps = els.timestampsSelect.value || timestampsFor(selectedModel(), transcriptFormat);
 
     // Build job_options (nested under JobCreateRequest)
     const jobOptions = {
@@ -581,6 +697,13 @@ async function handleSubmit() {
         outputs: outputs,
         timestamps,
     };
+    const language = els.languageSelect.value;
+    if (language && language !== 'auto') {
+        jobOptions.language = language;
+    }
+    if (els.taskTranslate.checked) {
+        jobOptions.task = 'translate';
+    }
     if (els.outputTranscript.checked) {
         jobOptions.transcript_format = transcriptFormat;
     }

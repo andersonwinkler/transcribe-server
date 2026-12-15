@@ -236,6 +236,15 @@ curl -s -X POST http://127.0.0.1:8010/api/v1/jobs \
   -F model=whisper-large-v3-turbo \
   -F timestamps=segment
 # 202 {"job_id":"<32-hex>"}
+
+# Speaker diarization + timestamps (models with capabilities.diarize=true;
+# diarize defaults to true there — pass model_options to override per job):
+curl -s -X POST http://127.0.0.1:8010/api/v1/jobs \
+  -H "Authorization: Bearer $TOKEN" \
+  -F file=@meeting.ogg \
+  -F model=multitalker-parakeet-streaming-0.6b-v1 \
+  -F timestamps=token \
+  -F 'model_options={"diarize": true}'
 ```
 
 ## Reverse proxy

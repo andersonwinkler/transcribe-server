@@ -562,6 +562,23 @@ def _emit_progress(progress: Callable[[dict[str, Any]], None] | None, processed_
         logger.warning("progress callback raised; continuing transcription", exc_info=True)
 
 
+def _with_descriptor_defaults(
+    model_options: dict[str, Any] | None, descriptor: ModelDescriptor
+) -> dict[str, Any]:
+    """Fill in descriptor-declared defaults for options the job omitted.
+
+    A descriptor's ``model_options[name].default`` is the operator's statement
+    of intent (e.g. ``diarize: true`` on a diarizing model); jobs that do not
+    name the option explicitly receive it here. Client-provided values always
+    win, including explicit ``false``/``0``.
+    """
+    merged = dict(model_options or {})
+    for name, schema in (descriptor.model_options or {}).items():
+        if name not in merged and schema.default is not None:
+            merged[name] = schema.default
+    return merged
+
+
 def _split_options(
     model_options: dict[str, Any] | None, *, family: str
 ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
@@ -703,6 +720,9 @@ def transcribe_job(
         job_id: Correlation id echoed into the envelope.
         model_options: Descriptor-validated options (validated at submit time,
             ) — mapped onto binding parameters, never re-validated here.
+            Options the job omitted take the descriptor's declared ``default``
+            (see :func:`_with_descriptor_defaults`); the envelope echoes the
+            effective set.
         progress: Optional ``({stage, processed_ms, total_ms})`` callback
             (contract consumed by the job pipeline). The binding exposes no
             incremental progress hook anywhere on the batch path — neither
@@ -744,6 +764,7 @@ def transcribe_job(
 
     pcm, total_ms = _read_pcm(wav_path)
 
+    model_options = _with_descriptor_defaults(model_options, loaded.descriptor)
     run_kwargs, session_kwargs, family_kwargs = _split_options(
         model_options, family=loaded.descriptor.family
     )

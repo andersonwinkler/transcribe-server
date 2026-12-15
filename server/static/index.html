@@ -8,7 +8,7 @@
 </head>
 <body>
     <div class="container">
-        <!-- API Key Gate: shown until a valid key is entered (the rest of
+        <!-- API key gate: shown until a valid key is entered (the rest of
              the UI, including file upload, stays hidden behind it). -->
         <div id="gate">
             <header>
@@ -16,7 +16,7 @@
             </header>
             <form id="keyform">
                 <div class="section">
-                    <label for="api-key-input">API Key (bearer token)</label>
+                    <label for="api-key-input">API key (bearer token)</label>
                     <input
                         type="password"
                         id="api-key-input"
@@ -43,13 +43,13 @@
         </header>
 
         <main>
-            <!-- Input Type Selection -->
+            <!-- Input type selection -->
             <div class="section">
-                <label>Input Type</label>
+                <label>Input type</label>
                 <div class="radio-group">
                     <label>
                         <input type="radio" name="input-type" value="file" checked>
-                        Upload File
+                        Upload file
                     </label>
                     <label>
                         <input type="radio" name="input-type" value="url">
@@ -62,7 +62,7 @@
                 </div>
             </div>
 
-            <!-- File Drop Zone -->
+            <!-- File drop zone -->
             <div id="drop-zone" class="section drop-zone">
                 <input type="file" id="file-input" name="file" accept="audio/*,video/*" required>
                 <div class="drop-zone-content">
@@ -95,7 +95,7 @@
                 >
             </div>
 
-            <!-- Model Selection -->
+            <!-- Model selection -->
             <div class="section">
                 <label for="model-select">Model</label>
                 <select id="model-select" required disabled>
@@ -103,36 +103,58 @@
                 </select>
             </div>
 
-            <!-- Model Options (dynamically generated) -->
+            <!-- Model options (dynamically generated) -->
             <div id="model-options" class="section" style="display:none;">
-                <label>Model Options</label>
+                <label>Model options</label>
                 <div id="model-options-container"></div>
             </div>
 
-            <!-- Job Options -->
+            <!-- Job options -->
             <div class="section">
-                <label>Job Options</label>
+                <label>Job options</label>
                 <div class="options-grid">
+                    <div id="timestamps-group" class="sub-option">
+                        <label for="timestamps">Timestamps
+                            <span class="per-model-chip" title="Allowed values come from the selected model's descriptor (capabilities.timestamp_kinds) and change when you switch models.">◈ per-model</span>
+                        </label>
+                        <select id="timestamps"></select>
+                    </div>
+                    <div id="language-group" class="sub-option">
+                        <label for="language">Language
+                            <span class="per-model-chip" title="Options come from the selected model's descriptor (languages.list / auto_detect).">◈ per-model</span>
+                        </label>
+                        <select id="language"></select>
+                    </div>
+                    <div id="task-translate-group" class="sub-option">
+                        <label>
+                            <input type="checkbox" id="task-translate">
+                            <span>Translate to English
+                                <span class="per-model-chip" title="Requires model translate support (capabilities.translate); greyed out when the model cannot translate.">◈ per-model</span>
+                            </span>
+                        </label>
+                    </div>
                     <label>
                         <input type="checkbox" id="remove-ads">
-                        <span>Remove Ads (ad detection)</span>
+                        <span>Remove ads from transcript</span>
                     </label>
                     <label>
                         <input type="checkbox" id="output-transcript" checked>
                         <span>Transcript</span>
                     </label>
                     <div id="transcript-format-group" class="sub-option">
-                        <label for="transcript-format">Format</label>
+                        <label for="transcript-format">Format
+                            <span class="per-model-chip" title="Formats the selected model's descriptor advertises (transcript_formats).">◈ per-model</span>
+                        </label>
                         <select id="transcript-format">
                             <option value="json">JSON</option>
                             <option value="srt">SRT</option>
                             <option value="vtt">WebVTT</option>
-                            <option value="txt">Plain Text</option>
+                            <option value="txt">Plain text</option>
                         </select>
                     </div>
                     <label>
                         <input type="checkbox" id="output-ad-free">
-                        <span>Ad-free Audio</span>
+                        <span>Ad-free audio</span>
                     </label>
                     <div id="ad-free-format-group" class="sub-option">
                         <label for="ad-free-format">Format</label>
@@ -146,21 +168,21 @@
                     </div>
                     <label>
                         <input type="checkbox" id="output-original">
-                        <span>Original Audio</span>
+                        <span>Original audio</span>
                     </label>
                 </div>
             </div>
 
-            <!-- Submit Button -->
+            <!-- Submit button -->
             <button id="submit-btn" class="btn btn-primary" disabled>
                 Transcribe
             </button>
         </main>
 
-        <!-- Progress Section -->
+        <!-- Progress section -->
         <div id="progress-section" class="section" style="display:none;">
             <div class="progress-header">
-                <h3>Job Progress</h3>
+                <h3>Job progress</h3>
                 <span id="job-status">queued</span>
             </div>
             <p class="progress-job-id">Job ID: <span id="progress-job-id"></span></p>
@@ -180,9 +202,9 @@
             </button>
         </div>
 
-        <!-- Result Section -->
+        <!-- Result section -->
         <div id="result-section" class="section" style="display:none;">
-            <h3>Job Results</h3>
+            <h3>Job results</h3>
             <div class="result-meta">
                 <p><strong>Job ID:</strong> <span id="result-job-id"></span></p>
                 <p><strong>State:</strong> <span id="result-state"></span></p>
@@ -198,34 +220,34 @@
                 <h5>Transcript</h5>
                 <p>Format: <span id="transcript-format-result"></span></p>
                 <button class="btn btn-download" onclick="downloadArtifact('transcript')">
-                    Download Transcript
+                    Download transcript
                 </button>
             </div>
 
             <div class="artifact-download" id="ad-free-artifact" style="display:none;">
-                <h5>Ad-free Audio</h5>
+                <h5>Ad-free audio</h5>
                 <p>Format: <span id="ad-free-format-result"></span></p>
                 <button class="btn btn-download" onclick="downloadArtifact('ad_free_audio')">
-                    Download Ad-free Audio
+                    Download ad-free audio
                 </button>
             </div>
 
             <div class="artifact-download" id="original-artifact" style="display:none;">
-                <h5>Original Audio</h5>
+                <h5>Original audio</h5>
                 <p>Format: <span id="original-format-result"></span></p>
                 <button class="btn btn-download" onclick="downloadArtifact('original_audio')">
-                    Download Original Audio
+                    Download original audio
                 </button>
             </div>
             </div>
 
             <div id="ad-spans-section" class="section" style="display:none;">
-                <h4>Ad Spans</h4>
+                <h4>Ad spans</h4>
                 <pre id="ad-spans"></pre>
             </div>
 
             <button id="new-job-btn" class="btn btn-primary">
-                Start New Job
+                Start new job
             </button>
         </div>
 

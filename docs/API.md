@@ -256,7 +256,16 @@ nothing behind).
 | `timestamps` | `"segment"` | `none` \| `segment` \| `word` \| `token` — must be advertised by the model |
 | `language` | `null` | ISO code or `auto`; gated by the descriptor's `languages` |
 | `task` | `null` | `transcribe` \| `translate`; `translate` needs model translate support |
-| `model_options` | `{}` | object validated against the descriptor's `model_options` (+ `threads`, int 1–64) |
+| `model_options` | `{}` | object validated against the descriptor's `model_options` schema (e.g. `threads`, `diarize` on diarizing models) |
+
+The legal `model_options` keys are exactly the keys the descriptor schema
+declares (visible in `GET /api/v1/models`). A descriptor option's `default`
+is applied at run time when the job omits that option; passing the option
+explicitly always wins (including `false`/`0`). On a model with
+`capabilities.diarize: true` the descriptor usually defaults `diarize` to
+`true`, so speaker-attributed output is the default — send
+`"model_options": {"diarize": false}` to opt out (see `speaker_segments`
+below).
 | `topic_hints` | `null` | free text: what the recording is about (sharpens ad judgment) |
 | `content_type`, `brand_names`, `program_names`, `channel_names`, `source` | `null` | free-text provenance/context hints (strings) |
 | `transcript_format` | `"json"` | format the descriptor lists (`json`, `srt`, `vtt`, `txt`); multipart field of the same name. `srt`/`vtt` require `timestamps` ≠ `none` |
@@ -356,7 +365,12 @@ content type is chosen per container (JSON transcript, subtitle text,
 The default `json` transcript artifact is a **document**, not a bare string:
 `{job_id, model, model_options, detected_language, returned_timestamp_kind,
 timings, full_text, segments, words, tokens}` — `full_text` is the whole
-transcript and `segments` carries `{text, t0_ms, t1_ms, …}` rows. The
+transcript and `segments` carries `{text, t0_ms, t1_ms, …}` rows. When the
+job ran with `diarize=true`, the document also carries
+`speaker_segments`: `{speaker_id, t0_ms, t1_ms, text, p}` speaker turns on
+their own timeline (turns may have empty `text` or zero times depending on
+how the model attributes speakers; treat `segments`/`words` as the text
+timeline and `speaker_segments` as the diarization source of truth). The
 `timings` inside this artifact are the **binding's** model timings only, not
 the job's stage timings (those live in the result document). `srt`/`vtt`
 artifacts are plain subtitle text; `txt` is the bare transcript.

@@ -147,7 +147,8 @@ To add a model:
 curl -s -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8010/api/v1/models
 ```
 
-Templates ship under [`../models/`](../models) (Whisper and Parakeet).
+Templates ship under [`../models/`](../models) (Whisper, Parakeet —
+including the multitalker diarizing bundle — and Granite Speech).
 They are **templates**: point `gguf` at wherever your `.gguf` files actually
 live. When no descriptor validates, `/api/v1/models` returns `[]`.
 
@@ -165,7 +166,7 @@ Extra keys are rejected; `id`, `family` and `gguf` must be non-empty.
 | `capabilities.translate`, `.diarize`, `.vad`, `.pnc`, `.itn`, `.streaming` | Capability flags surfaced to clients and cross-checked against the binding at first load. |
 | `capabilities.max_audio_ms` | Largest audio length the model accepts (`null` = unlimited). |
 | `languages.auto_detect`, `.list`, `.task_translate` | Language selection surface; gates `language` and `task`. |
-| `model_options` | Per-option schema (`type`, `values`/`min`/`max`, `default`, `description`) that submit-time validation and `GET /api/v1/models` both use. |
+| `model_options` | Per-option schema (`type`, `values`/`min`/`max`, `default`, `description`) that submit-time validation and `GET /api/v1/models` both use. A job that omits an option receives its `default` at run time; explicit client values always win. |
 | `transcript_formats` | Formats this model can emit (`json`, `srt`, `vtt`, `txt`). |
 | `detector.prompt` | Default ad-detection prompt for this model (wins over `llm.prompt`). |
 
